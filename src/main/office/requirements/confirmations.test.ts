@@ -98,7 +98,8 @@ describe('trusted confirmation channel', () => {
     expect(result.report!.conflicts.some(c => c.resolution === ConflictResolution.Open)).toBe(false);
     expect(listPendingConfirmations(cwd)).toHaveLength(0);
     const reqs = result.report!.requirementStats;
-    expect(reqs.total).toBe(2);
+    expect(reqs.total).toBe(1); // 现行仅 REQ-NEW
+    expect(reqs.superseded).toBe(1);
   });
 
   test('user reject keeps conflict and persists decision (no re-pending)', async () => {

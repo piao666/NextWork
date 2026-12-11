@@ -25,6 +25,7 @@ import {
 import type {
   Requirement,
   RequirementsTaskReport,
+  SourceBlock,
   VerificationResult,
   VerifyBinding,
 } from '../../../shared/office/requirements/types';
@@ -41,6 +42,12 @@ function sha(buffer: Buffer): string {
   return createHash('sha256').update(buffer).digest('hex');
 }
 
+/** 领域规则版本提供者（主进程接线注入；影响 bindingHash，规则变化→结果失效）。 */
+let rulesVersionProvider: (() => string) | null = null;
+export function configureVerifyContext(deps: { getRulesVersion?: () => string }): void {
+  rulesVersionProvider = deps.getRulesVersion ?? null;
+}
+
 export function computeBindingHash(
   artifactBuffer: Buffer,
   requirements: readonly Requirement[],
@@ -48,10 +55,12 @@ export function computeBindingHash(
 ): string {
   return sha(Buffer.from(JSON.stringify({
     artifact: sha(artifactBuffer),
-    requirements: requirements.map(r => [r.id, r.source.quote, r.value, r.operator, r.strength, r.unit]),
+    // 审查修复：覆盖影响检查器选择与结论的全部字段（subject/category/operator/…）
+    requirements: requirements.map(r => [r.id, r.subject, r.category, r.source.quote, r.value, r.operator, r.strength, r.unit]),
     template: templateBuffer ? sha(templateBuffer) : null,
     verifier: VERIFIER_VERSION,
     schema: REQUIREMENTS_SCHEMA_VERSION,
+    rulesVersion: rulesVersionProvider?.() ?? 'unknown',
   })));
 }
 
@@ -64,6 +73,26 @@ function baseResult(requirement: Requirement, method: VerificationMethod, artifa
     toolVersion: VERIFIER_VERSION,
     checkedAt: Date.now(),
   };
+}
+
+/** 检查器支持的操作符；不支持→uncheckable（审查修复 5：不得按 equals 误比 gte/lte）。 */
+const SUPPORTED_OPERATORS: Record<string, readonly string[]> = {
+  'section.exists': ['equals', 'contains'],
+  'body.font_size': ['equals'],
+  'page.margins': ['equals', 'gte', 'lte'],
+  field: ['equals', 'contains'],
+};
+
+function checkerKeyOf(subject: string): string | null {
+  if (subject === 'section.exists' || subject === 'body.font_size') return subject;
+  if (/^page\.margins\.(top|bottom|left|right)$/.test(subject)) return 'page.margins';
+  if (subject.startsWith('field.')) return 'field';
+  return null;
+}
+
+/** 正文范围定义：顶层段落（bodyIndex>=0 且非页眉页脚 part）；表格/页眉页脚不属于正文。 */
+function bodyParagraphs(parsed: EvidenceParseResult): SourceBlock[] {
+  return parsed.blocks.filter(b => b.type === 'paragraph' && b.anchor.kind === 'docx' && b.anchor.bodyIndex >= 0 && !b.anchor.part);
 }
 
 function checkRequirement(
@@ -79,12 +108,19 @@ function checkRequirement(
   }
   const subject = requirement.subject;
   const value = requirement.value;
+  const key = checkerKeyOf(subject);
+  if (key && !SUPPORTED_OPERATORS[key].includes(requirement.operator)) {
+    result.status = VerificationStatus.Uncheckable;
+    result.limitation = `检查器 ${key} 不支持操作符 ${requirement.operator}（支持：${SUPPORTED_OPERATORS[key].join('/')}）`;
+    return result;
+  }
 
   if (subject === 'section.exists') {
     result.method = VerificationMethod.SectionStructure;
-    const titles = parsed.blocks.filter(b => b.type === 'heading').map(b => b.text.trim());
-    const hit = titles.find(t => typeof value === 'string' && t.includes(value));
-    result.measuredValue = hit ?? null;
+    const headings = parsed.blocks.filter(b => b.type === 'heading');
+    const hit = headings.find(b => typeof value === 'string' && b.text.trim().includes(value));
+    result.measuredValue = hit?.text.trim() ?? null;
+    if (hit) result.artifactAnchor = { kind: 'docx', bodyIndex: hit.anchor.kind === 'docx' ? hit.anchor.bodyIndex : -1, artifactPath };
     result.status = hit ? VerificationStatus.Passed : VerificationStatus.Failed;
     return result;
   }
@@ -97,21 +133,34 @@ function checkRequirement(
       result.limitation = '目标字号无法归一（非 pt 数值/中文字号名）';
       return result;
     }
-    const paragraphs = parsed.blocks.filter(b => b.type === 'paragraph');
+    const paragraphs = bodyParagraphs(parsed);
     if (paragraphs.length === 0) {
       result.status = VerificationStatus.Uncheckable;
-      result.limitation = '产物无正文段落';
+      result.limitation = '产物无正文段落（正文=顶层段落，不含表格/页眉页脚）';
       return result;
     }
-    if (paragraphs.some(p => p.formatting?.szHalfPt === undefined)) {
+    // 混合字号：失败（实测值列出）；继承无直接事实：uncheckable
+    const mixed = paragraphs.filter(p => p.formatting?.szMixed);
+    if (mixed.length > 0) {
+      result.status = VerificationStatus.Failed;
+      result.measuredValue = mixed.map(p => (p.formatting?.szHalfPtValues ?? []).map(v => v / 2).join('/')).join('|');
+      result.artifactAnchor = { kind: 'docx', bodyIndex: mixed[0].anchor.kind === 'docx' ? mixed[0].anchor.bodyIndex : -1, artifactPath };
+      result.limitation = '存在混合字号段落（首 run 不代表整段）';
+      return result;
+    }
+    const inherited = paragraphs.filter(p => p.formatting?.szHalfPt === undefined);
+    if (inherited.length > 0) {
       result.status = VerificationStatus.Uncheckable;
       result.limitation = '存在无直接字号事实的段落（样式继承不解析），首批不判通过';
+      result.artifactAnchor = { kind: 'docx', bodyIndex: inherited[0].anchor.kind === 'docx' ? inherited[0].anchor.bodyIndex : -1, artifactPath };
       return result;
     }
     const measured = [...new Set(paragraphs.map(p => (p.formatting!.szHalfPt as number) / 2))];
     result.measuredValue = measured.join('|');
-    result.status = measured.every(pt => Math.abs(pt - target) < 1e-9)
-      ? VerificationStatus.Passed : VerificationStatus.Failed;
+    const bad = paragraphs.find(p => Math.abs((p.formatting!.szHalfPt as number) / 2 - target) > 1e-9);
+    const anchorBlock = bad ?? paragraphs[0];
+    result.artifactAnchor = { kind: 'docx', bodyIndex: anchorBlock.anchor.kind === 'docx' ? anchorBlock.anchor.bodyIndex : -1, artifactPath };
+    result.status = bad ? VerificationStatus.Failed : VerificationStatus.Passed;
     return result;
   }
 
@@ -119,9 +168,9 @@ function checkRequirement(
   if (marginMatch) {
     result.method = VerificationMethod.PageMargins;
     const layout = parsed.layout;
-    if (!layout || layout.sectionCount !== 1) {
+    if (!layout || layout.sectionCount !== 1 || !layout.marginsTwips[0]) {
       result.status = VerificationStatus.Uncheckable;
-      result.limitation = '多节或缺少 sectPr 页边距事实，首批不判通过';
+      result.limitation = '多节（含段落 pPr 内前节）或缺 pgMar 事实，无法确认全部节，不判通过';
       return result;
     }
     if (typeof value !== 'number') {
@@ -129,19 +178,22 @@ function checkRequirement(
       result.limitation = '页边距目标须为 mm 数值';
       return result;
     }
-    const measuredMm = layout.marginsTwips[0][marginMatch[1] as 'top' | 'bottom' | 'left' | 'right'] / TWIPS_PER_MM;
+    const measuredMm = layout.marginsTwips[0]![marginMatch[1] as 'top' | 'bottom' | 'left' | 'right'] / TWIPS_PER_MM;
     result.measuredValue = Number(measuredMm.toFixed(2));
-    result.status = Math.abs(measuredMm - value) <= MARGIN_TOLERANCE_MM
-      ? VerificationStatus.Passed : VerificationStatus.Failed;
+    const ok = requirement.operator === 'gte' ? measuredMm >= value - MARGIN_TOLERANCE_MM
+      : requirement.operator === 'lte' ? measuredMm <= value + MARGIN_TOLERANCE_MM
+        : Math.abs(measuredMm - value) <= MARGIN_TOLERANCE_MM;
+    result.status = ok ? VerificationStatus.Passed : VerificationStatus.Failed;
     return result;
   }
 
   if (subject.startsWith('field.')) {
     result.method = VerificationMethod.FieldValue;
-    const fullText = parsed.blocks.map(b => b.text).join('\n').replace(/\s+/g, '');
     const needle = String(value ?? '').replace(/\s+/g, '');
+    const hitBlock = parsed.blocks.find(b => b.text.replace(/\s+/g, '').includes(needle));
     result.measuredValue = needle || null;
-    result.status = needle && fullText.includes(needle) ? VerificationStatus.Passed : VerificationStatus.Failed;
+    if (hitBlock) result.artifactAnchor = { kind: 'docx', bodyIndex: hitBlock.anchor.kind === 'docx' ? hitBlock.anchor.bodyIndex : -1, artifactPath };
+    result.status = needle && hitBlock ? VerificationStatus.Passed : VerificationStatus.Failed;
     result.limitation = '仅存在性检查；字段位置校验待 P2.2 字段映射';
     return result;
   }
@@ -178,8 +230,10 @@ export async function verifyTask(
   const parsed = artifactPath.toLowerCase().endsWith('.docx')
     ? await parseDocxEvidence(artifactBuffer, path.basename(artifactPath), artifactPath)
     : null;
-  const results = files.requirements.map(r => checkRequirement(r, parsed, artifactPath));
-  const bindingHash = computeBindingHash(artifactBuffer, files.requirements, templateBuffer);
+  // 审查修复 5：已被可信确认替代的旧要求不作现行要求回验（历史证据保留在台账）
+  const active = files.requirements.filter(r => !r.supersededBy);
+  const results = active.map(r => checkRequirement(r, parsed, artifactPath));
+  const bindingHash = computeBindingHash(artifactBuffer, active, templateBuffer);
   for (const r of results) r.bindingHash = bindingHash;
   const binding: VerifyBinding = { bindingHash, artifactPath, templatePath, checkedAt: Date.now() };
   files.verification = results;
@@ -199,7 +253,7 @@ export function isVerificationStale(files: {
   try {
     const artifactBuffer = fs.readFileSync(binding.artifactPath);
     const templateBuffer = binding.templatePath ? fs.readFileSync(binding.templatePath) : undefined;
-    return computeBindingHash(artifactBuffer, files.requirements, templateBuffer) !== binding.bindingHash;
+    return computeBindingHash(artifactBuffer, files.requirements.filter(r => !r.supersededBy), templateBuffer) !== binding.bindingHash;
   } catch {
     return true; // 产物/模板不可读 = 结果失效
   }

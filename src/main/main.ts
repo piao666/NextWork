@@ -720,6 +720,7 @@ import {
   resolveRequirementsMcpLaunch,
 } from './office/requirements/requirementsMcp';
 import { assertCwdAllowed,configureRequirementsBoundary } from './office/requirements/taskEntry';
+import { configureVerifyContext } from './office/requirements/verify';
 import { OpenClawSessionIpc } from './openclawSession/constants';
 import { OpenClawSessionPolicyIpc } from './openclawSessionPolicy/constants';
 import {
@@ -6010,6 +6011,17 @@ const startAskUserServer = async (): Promise<void> => {
     getAllowedCwds: () => {
       const store = getCoworkStore();
       return [...new Set([store.getConfig().workingDirectory, ...store.listAllSessionCwds()])].filter(Boolean);
+    },
+  });
+  // 回验 bindingHash 纳入领域规则版本（规则变化→结果失效）
+  configureVerifyContext({
+    getRulesVersion: () => {
+      try {
+        const manifest = JSON.parse(fs.readFileSync(path.join(app.getPath('userData'), 'SKILLs', 'office-routing', 'domain', 'bid', 'manifest.json'), 'utf8')) as { version?: string };
+        return manifest.version ?? 'unknown';
+      } catch {
+        return 'unknown';
+      }
     },
   });
   runtime.setMemoryWriteHandler(async request => memoryService.writeFromAgent(request));

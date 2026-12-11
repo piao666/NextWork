@@ -3,6 +3,7 @@
  * 未知不折算通过；格式/要求/法律判断不合并成整体合规结论。
  */
 import {
+  ConflictResolution,
   ContentCheckStatus,
   ExtractionStatus,
   RequirementsTaskStage,
@@ -39,6 +40,8 @@ export function buildReport(
   bindingHash?: string,
   stale?: boolean,
 ): RequirementsTaskReport {
+  // 审查修复 5：已被替代要求保留历史证据但不作现行要求统计/阻止交付
+  const active = requirements.filter(r => !r.supersededBy);
   const byStatus: RequirementsTaskReport['requirementStats']['byStatus'] = {
     [ExtractionStatus.Proposed]: 0,
     [ExtractionStatus.Confirmed]: 0,
@@ -47,7 +50,7 @@ export function buildReport(
   };
   const byCategory: RequirementsTaskReport['requirementStats']['byCategory'] = {};
   let mandatoryConfirmed = 0;
-  for (const requirement of requirements) {
+  for (const requirement of active) {
     byStatus[requirement.extractionStatus] += 1;
     byCategory[requirement.category] = (byCategory[requirement.category] ?? 0) + 1;
     if (requirement.extractionStatus === ExtractionStatus.Confirmed && requirement.strength === RequirementStrength.Mandatory) {
@@ -56,7 +59,7 @@ export function buildReport(
   }
 
   const needsReview: RequirementsTaskReport['needsReview'] = [];
-  for (const requirement of requirements) {
+  for (const requirement of active) {
     if (requirement.extractionStatus === ExtractionStatus.NeedsReview) {
       const unverifiable = requirement.contentChecks.filter(c => c.status !== ContentCheckStatus.Consistent).map(c => `${c.field}:${c.detail ?? c.status}`);
       needsReview.push({
@@ -92,8 +95,10 @@ export function buildReport(
   const byReqId = new Map(verification.map(v => [v.requirementId, v]));
   const effectiveStatus = (requirement: Requirement): VerificationStatus =>
     byReqId.get(requirement.id)?.status ?? requirement.verification.status;
-  for (const requirement of requirements) {
-    switch (effectiveStatus(requirement)) {
+  // 审查修复 3：失效结果排除出有效通过统计（全部计 notChecked，门标须重新回验）
+  for (const requirement of active) {
+    const status = stale ? VerificationStatus.NotChecked : effectiveStatus(requirement);
+    switch (status) {
       case VerificationStatus.Passed: verificationSummary.passed += 1; verificationSummary.checked += 1; break;
       case VerificationStatus.Failed: verificationSummary.failed += 1; verificationSummary.checked += 1; break;
       case VerificationStatus.NeedsReview: verificationSummary.needsReview += 1; break;
@@ -103,30 +108,55 @@ export function buildReport(
     }
   }
 
-  // 交付门（P2.0d）：failed 的 mandatory confirmed 阻止交付；缺口允许带缺口交付但须展示
+  // 交付门（P2.0d + 审查修复 3/4）：failed mandatory confirmed 阻止；失效须重验；
+  // 缺口统一汇总：来源覆盖缺口 + 未确认要求 + 未解决冲突 + 回验缺口
   const reasons: string[] = [];
   const gaps: string[] = [];
-  for (const requirement of requirements) {
-    const status = effectiveStatus(requirement);
+  if (stale && mandatoryConfirmed > 0) {
+    reasons.push('回验结果已失效（产物/要求/模板/规则变化），须重新回验后方可交付');
+  }
+  for (const requirement of active) {
+    const status = stale ? VerificationStatus.NotChecked : effectiveStatus(requirement);
     const isMandatoryConfirmed = requirement.strength === RequirementStrength.Mandatory
       && requirement.extractionStatus === ExtractionStatus.Confirmed;
-    if (status === VerificationStatus.Failed && isMandatoryConfirmed) {
+    if (!stale && status === VerificationStatus.Failed && isMandatoryConfirmed) {
       reasons.push(`${requirement.id}（${requirement.subject}）回验不通过，阻止交付`);
     }
     if (isMandatoryConfirmed && (status === VerificationStatus.NotChecked || status === VerificationStatus.Uncheckable || status === VerificationStatus.NeedsReview)) {
       gaps.push(`${requirement.id}（${requirement.subject}）${status}：带缺口交付须展示`);
+    }
+    // 未确认但可能具强制性的要求（needs_review/proposed/conflicted 且 mandatory/unknown）
+    if (requirement.extractionStatus !== ExtractionStatus.Confirmed
+      && (requirement.strength === RequirementStrength.Mandatory || requirement.strength === RequirementStrength.Unknown)) {
+      gaps.push(`${requirement.id}（${requirement.subject}）未确认（${requirement.extractionStatus}）且可能具强制性：须人工确认`);
+    }
+  }
+  // 来源覆盖缺口统一进交付门
+  for (const doc of task.documents) {
+    if (doc.referencedButMissing) gaps.push(`来源缺口：附件缺失 ${doc.fileName}`);
+    if (doc.readFailureReason) gaps.push(`来源缺口：${doc.fileName} ${doc.readFailureReason}`);
+  }
+  for (const cov of coverage) {
+    if (cov.truncation) gaps.push(`来源缺口：${cov.sourceId} 截断 ${cov.truncation.limit}/${cov.truncation.actual} ${cov.truncation.unit}`);
+    for (const rp of cov.reviewPages ?? []) gaps.push(`来源缺口：${cov.sourceId} 第 ${rp.page} 页 ${rp.reason}`);
+    for (const fp of cov.failedPages ?? []) gaps.push(`来源缺口：${cov.sourceId} 第 ${fp.page} 页解析失败 ${fp.reason}`);
+  }
+  // 未解决冲突进交付门缺口
+  for (const conflict of conflicts) {
+    if (conflict.resolution === ConflictResolution.Open) {
+      gaps.push(`未解决冲突 ${conflict.id}（${conflict.requirementIds.join('/')}）：${conflict.reason}`);
     }
   }
 
   return {
     task,
     coverage,
-    requirementStats: { total: requirements.length, byStatus, byCategory, mandatoryConfirmed },
+    requirementStats: { total: active.length, byStatus, byCategory, mandatoryConfirmed, superseded: requirements.length - active.length },
     conflicts,
     needsReview,
     verificationSummary,
     toolLimitations,
-    deliveryGate: { blocked: reasons.length > 0, reasons, gaps, bindingHash, stale },
+    deliveryGate: { blocked: reasons.length > 0, reasons, gaps, reverifyRequired: Boolean(stale), bindingHash, stale },
   };
 }
 

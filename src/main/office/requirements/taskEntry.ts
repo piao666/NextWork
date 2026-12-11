@@ -401,12 +401,12 @@ export function getTaskReport(cwd: string, taskId: string): RequirementsTaskRepo
   const files = loadTask(cwd, taskId);
   if (!files) return null;
   const stale = isVerificationStale(files);
-  if (files.report) {
-    return files.report.deliveryGate
-      ? { ...files.report, deliveryGate: { ...files.report.deliveryGate, stale } }
-      : files.report;
+  // 审查修复 3：失效时重建报告（失效结果不计入有效通过统计，门标须重新回验）
+  if (stale) {
+    return buildReport(files.task, files.coverage, files.requirements, files.conflicts, TOOL_LIMITATIONS, files.verification, files.verifyBinding?.bindingHash, true);
   }
-  return buildReport(files.task, files.coverage, files.requirements, files.conflicts, TOOL_LIMITATIONS, files.verification, files.verifyBinding?.bindingHash, stale);
+  if (files.report) return files.report;
+  return buildReport(files.task, files.coverage, files.requirements, files.conflicts, TOOL_LIMITATIONS, files.verification, files.verifyBinding?.bindingHash, false);
 }
 
 /** 供测试与诊断：任务当前 observable 状态。 */

@@ -84,7 +84,7 @@ export interface SourceBlock {
   /** OCR 数字/签章/表格等标待复核 */
   needsReview?: boolean;
   /** 直接格式事实（仅直接属性，不含继承；P2 首批回验输入） */
-  formatting?: { szHalfPt?: number; firstLineTwips?: number };
+  formatting?: { szHalfPt?: number; szMixed?: boolean; szHalfPtValues?: number[]; firstLineTwips?: number };
 }
 
 /** 单文件处理覆盖。"已处理"不等于"要求已全部识别"。 */
@@ -212,6 +212,8 @@ export interface RequirementsTaskReport {
     byStatus: Record<ExtractionStatus, number>;
     byCategory: Partial<Record<RequirementCategory, number>>;
     mandatoryConfirmed: number;
+    /** 已被替代的历史要求数（不计入现行统计） */
+    superseded?: number;
   };
   conflicts: ConflictGroup[];
   /** 待人工确认项（模糊/缺依据/OCR 待复核） */
@@ -232,6 +234,8 @@ export interface RequirementsTaskReport {
     blocked: boolean;
     reasons: string[];
     gaps: string[];
+    /** 结果失效须重新回验（失效结果不计入有效通过统计） */
+    reverifyRequired?: boolean;
     /** 回验绑定哈希（产物+要求+模板+规则版本+验证器版本）；不匹配=结果失效 */
     bindingHash?: string;
     stale?: boolean;

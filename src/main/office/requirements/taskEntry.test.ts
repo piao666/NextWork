@@ -187,11 +187,12 @@ describe('submission contract (审查问题 3/4)', () => {
     ], [{ addendumRequirementId: 'REQ-NEW', supersedesRequirementId: 'REQ-OLD', basis: '补遗一', evidence: amendmentEvidence, userConfirmed: true }]);
     // 无关批次追加：关系与冲突派生状态必须保持
     const second = submitRequirements(cwd, started.task.taskId, [proposed({ id: 'REQ-FONT' })]);
-    expect(second.report.requirementStats.total).toBe(3);
+    expect(second.report.requirementStats.total).toBe(2); // REQ-OLD 已被替代，不计入现行
+    expect(second.report.requirementStats.superseded).toBe(1);
     expect(second.report.conflicts.some(c => c.resolution === ConflictResolution.ManuallyResolved)).toBe(true);
     // 单条重提：关系仍在（持久化重算）
     const third = submitRequirements(cwd, started.task.taskId, [proposed({ id: 'REQ-FONT', value: '四号' })]);
-    expect(third.report.requirementStats.total).toBe(3);
+    expect(third.report.requirementStats.total).toBe(2);
     expect(third.report.conflicts.some(c => c.resolution === ConflictResolution.ManuallyResolved)).toBe(true);
     const old = third.report.task.documents.length >= 0 ? getTaskReport(cwd, started.task.taskId) : null;
     expect(old).not.toBeNull();

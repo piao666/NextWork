@@ -9,7 +9,6 @@
  * 进程中断后加载恢复一致状态（指针/备份机制复用 workspace）。
  */
 import fs from 'fs';
-import path from 'path';
 
 import {
   ConfirmationDecision,
@@ -20,33 +19,17 @@ import type {
   VersionRelation,
 } from '../../../shared/office/requirements/types';
 import { submitWithFiles } from './taskEntry';
-import { assertValidTaskId, loadTask, saveTaskFiles, workspaceRoot } from './workspace';
+import { loadTask, saveTaskFiles, workspaceRoot } from './workspace';
 
 export function relationKeyOf(relation: VersionRelation): string {
   return `${relation.addendumRequirementId}→${relation.supersedesRequirementId}`;
 }
 
-/** 读取某任务当前快照的待确认队列（不触发迁移写）。 */
+/** 读取某任务当前快照的待确认队列（复用完整快照校验与备份恢复；损坏不可恢复时抛错而非显示空队列）。 */
 function readPendingSnapshot(cwd: string, taskId: string): PendingRelationConfirmation[] {
-  assertValidTaskId(taskId);
-  const dir = path.join(workspaceRoot(cwd), taskId);
-  const pointerPath = path.join(dir, 'current.json');
-  try {
-    const pointer = JSON.parse(fs.readFileSync(pointerPath, 'utf8')) as { storageVersion?: number };
-    if (Number.isSafeInteger(pointer.storageVersion)) {
-      const file = path.join(dir, `v${pointer.storageVersion}`, 'pending.json');
-      const parsed = JSON.parse(fs.readFileSync(file, 'utf8')) as unknown;
-      return Array.isArray(parsed) ? parsed as PendingRelationConfirmation[] : [];
-    }
-  } catch {
-    //  fallthrough 到旧布局
-  }
-  try {
-    const legacy = JSON.parse(fs.readFileSync(path.join(dir, 'pending.json'), 'utf8')) as { pending?: unknown };
-    return Array.isArray(legacy.pending) ? legacy.pending as PendingRelationConfirmation[] : [];
-  } catch {
-    return [];
-  }
+  const files = loadTask(cwd, taskId);
+  if (!files) throw new Error(`task snapshot unreadable: ${taskId}`);
+  return files.pending;
 }
 
 /** 列出某工作目录下所有任务的待确认关系（渲染层确认卡片数据源）。 */

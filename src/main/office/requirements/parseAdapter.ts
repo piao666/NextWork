@@ -33,8 +33,8 @@ export interface EvidenceParseResult {
   document: SourceDocument;
   blocks: SourceBlock[];
   coverage: SourceCoverage;
-  /** 节级页面设置（直接 sectPr；多节时回验页边距判 uncheckable） */
-  layout?: { sectionCount: number; marginsTwips: Array<{ top: number; bottom: number; left: number; right: number }> };
+  /** 节级页面设置（含段落 pPr 内前节 sectPr；null=该节缺 pgMar） */
+  layout?: { sectionCount: number; marginsTwips: Array<{ top: number; bottom: number; left: number; right: number } | null> };
 }
 
 export const DEFAULT_DOCX_ENTRY_LIMIT = 2000;
@@ -103,15 +103,17 @@ function findChild(nodes: OrderedNode[], tag: string): OrderedNode | undefined {
   return nodes.find(n => nodeTag(n) === tag);
 }
 
-/** 直接格式事实（仅直接属性；继承不解析，缺失=undefined，回验据此判 uncheckable）。 */
-function paraFormatting(pChildren: OrderedNode[]): { szHalfPt?: number; firstLineTwips?: number } {
-  const out: { szHalfPt?: number; firstLineTwips?: number } = {};
+/** 直接格式事实（仅直接属性；继承不解析，缺失=undefined，回验据此判 uncheckable）。
+ * 审查修复：扫描**全部**非空 run 的字号；混合字号标 szMixed（不得凭首 run 判整段）。 */
+function paraFormatting(pChildren: OrderedNode[]): { szHalfPt?: number; szMixed?: boolean; szHalfPtValues?: number[]; firstLineTwips?: number } {
+  const out: { szHalfPt?: number; szMixed?: boolean; szHalfPtValues?: number[]; firstLineTwips?: number } = {};
   const ppr = findChild(pChildren, 'pPr');
   if (ppr) {
     const ind = findChild(nodeChildren(ppr), 'ind');
     const firstLine = ind ? nodeAttr(ind, 'firstLine') : undefined;
     if (firstLine !== undefined && /^\d+$/.test(firstLine)) out.firstLineTwips = Number(firstLine);
   }
+  const szValues: number[] = [];
   for (const run of pChildren.filter(n => nodeTag(n) === 'r')) {
     const runChildren = nodeChildren(run);
     const t = findChild(runChildren, 't');
@@ -120,10 +122,34 @@ function paraFormatting(pChildren: OrderedNode[]): { szHalfPt?: number; firstLin
     const rpr = findChild(runChildren, 'rPr');
     const sz = rpr ? findChild(nodeChildren(rpr), 'sz') : undefined;
     const val = sz ? nodeAttr(sz, 'val') : undefined;
-    if (val !== undefined && /^\d+$/.test(val)) out.szHalfPt = Number(val);
-    break;
+    if (val !== undefined && /^\d+$/.test(val)) szValues.push(Number(val));
+  }
+  if (szValues.length > 0) {
+    const unique = [...new Set(szValues)];
+    out.szHalfPtValues = unique;
+    if (unique.length === 1) out.szHalfPt = unique[0];
+    else out.szMixed = true;
   }
   return out;
+}
+
+/** 段落 pPr 内的 sectPr（Word 多节文档的前节属性位置）；返回 pgMar twips 或 null。 */
+function paragraphSectMargins(pChildren: OrderedNode[]): { top: number; bottom: number; left: number; right: number } | null | undefined {
+  const ppr = findChild(pChildren, 'pPr');
+  if (!ppr) return undefined;
+  const sect = findChild(nodeChildren(ppr), 'sectPr');
+  if (!sect) return undefined;
+  return sectMargins(sect);
+}
+
+function sectMargins(sect: OrderedNode): { top: number; bottom: number; left: number; right: number } | null {
+  const pgMar = findChild(nodeChildren(sect), 'pgMar');
+  if (!pgMar) return null;
+  const num = (name: string): number => {
+    const v = nodeAttr(pgMar, name);
+    return v !== undefined && /^-?\d+$/.test(v) ? Number(v) : 0;
+  };
+  return { top: num('top'), bottom: num('bottom'), left: num('left'), right: num('right') };
 }
 
 function headingLevelOf(pChildren: OrderedNode[]): number | null {
@@ -267,6 +293,9 @@ export async function parseDocxEvidence(
     const children = nodeChildren(child);
     if (tag === 'p') {
       const text = collectText(children);
+      // 段落内分节（前节 sectPr 在 pPr 内）：计入节数与页边距序列
+      const paraSect = paragraphSectMargins(children);
+      if (paraSect !== undefined) state.marginsTwips.push(paraSect);
       if (text.trim()) {
         const level = headingLevelOf(children);
         if (level !== null) {
@@ -291,15 +320,8 @@ export async function parseDocxEvidence(
       walkTable(children, bodyIndex, [state.tableCounter], state);
       bodyIndex += 1;
     } else if (tag === 'sectPr') {
-      // 节级页面设置：直接 pgMar 事实（回验页边距输入；多节判 uncheckable）
-      const pgMar = findChild(children, 'pgMar');
-      if (pgMar) {
-        const num = (name: string): number => {
-          const v = nodeAttr(pgMar, name);
-          return v !== undefined && /^-?\d+$/.test(v) ? Number(v) : 0;
-        };
-        state.marginsTwips.push({ top: num('top'), bottom: num('bottom'), left: num('left'), right: num('right') });
-      }
+      // 末节 sectPr；缺 pgMar 记 null（回验判 uncheckable，不默认为 0 通过）
+      state.marginsTwips.push(sectMargins(child));
     } else if (UNKNOWN_STRUCTURE_TAGS.has(tag)) {
       state.unknownStructures.add(tag);
       const text = collectText(children);
