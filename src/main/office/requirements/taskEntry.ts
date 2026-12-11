@@ -39,18 +39,13 @@ import type {
 } from '../../../shared/office/requirements/types';
 import { mergeRequirements, type VersionRelation } from './merge';
 import { parseDocxEvidence, parsePdfEvidence } from './parseAdapter';
-import { buildReport, resolveTaskStatus } from './report';
+import { buildReport, resolveTaskStatus, TOOL_LIMITATIONS } from './report';
 import { validateProposedRequirement, validateRequirementIds } from './validate';
+import { isVerificationStale } from './verify';
 import { createTask, loadTask, saveTaskFiles, type TaskWorkspaceFiles,workspaceRoot } from './workspace';
 
-/** 本机能力边界声明（随报告交付；P0 能力矩阵 + P1 修复轮口径）。 */
-export const TOOL_LIMITATIONS = [
-  'DOCX 锚点为正文块序号/表格坐标（含嵌套路径），无渲染页码（未渲染不虚构页码）',
-  'PDF 锚点为页号，无表格坐标；逐页空文本（空白或扫描）标待复核；本机 OCR 不可用',
-  'PDF 超过 maxPages 截断、DOCX 超过条目上限失败、未识别结构降级提取均记入覆盖报告',
-  'confirmed 仅表示来源锚点已核验且可确定字段一致；语义与强制性无明确依据时待人工复核',
-  '语义响应、法律判断、签章真实性只能人工复核，不自动判定废标',
-];
+/** 本机能力边界声明（随报告交付；定义在 report，避免 verify↔taskEntry 循环依赖）。 */
+export { TOOL_LIMITATIONS } from './report';
 
 export interface StartTaskResult {
   task: RequirementsTask;
@@ -243,7 +238,7 @@ export async function startTask(request: RequirementsTaskRequest): Promise<Start
   task.documents = documents;
   task.errors = errors;
   task.status = resolveTaskStatus(documents, [], errors.length > 0);
-  const files: TaskWorkspaceFiles = { task, blocks, coverage, requirements: [], conflicts: [], relations: [], pending: [], decided: [], report: null };
+  const files: TaskWorkspaceFiles = { task, blocks, coverage, requirements: [], conflicts: [], relations: [], pending: [], decided: [], verification: [], report: null };
   saveTaskFiles(files);
   return { task, blocks, coverage, reused: false };
 }
@@ -398,15 +393,20 @@ export function submitWithFiles(
   files.pending = kept;
 
   const report = buildReport(task, coverage, requirements, conflicts, TOOL_LIMITATIONS);
-  saveTaskFiles({ task, blocks, coverage, requirements, conflicts, relations: acceptedRelations, pending: files.pending, decided: files.decided, report });
+  saveTaskFiles({ task, blocks, coverage, requirements, conflicts, relations: acceptedRelations, pending: files.pending, decided: files.decided, verification: [], report });
   return { report, rejected, pendingConfirmations: files.pending };
 }
 
 export function getTaskReport(cwd: string, taskId: string): RequirementsTaskReport | null {
   const files = loadTask(cwd, taskId);
   if (!files) return null;
-  if (files.report) return files.report;
-  return buildReport(files.task, files.coverage, files.requirements, files.conflicts, TOOL_LIMITATIONS);
+  const stale = isVerificationStale(files);
+  if (files.report) {
+    return files.report.deliveryGate
+      ? { ...files.report, deliveryGate: { ...files.report.deliveryGate, stale } }
+      : files.report;
+  }
+  return buildReport(files.task, files.coverage, files.requirements, files.conflicts, TOOL_LIMITATIONS, files.verification, files.verifyBinding?.bindingHash, stale);
 }
 
 /** 供测试与诊断：任务当前 observable 状态。 */

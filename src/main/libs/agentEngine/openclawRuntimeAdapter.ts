@@ -18801,6 +18801,16 @@ this.logAssistantModelLabel(
       ?? null;
   }
 
+  /**
+   * P2.0b 可信绑定：由网关注入的 sessionKey 反查会话真实 cwd（找不到返回 null）。
+   * 供要求台账 MCP 入口校验"注入身份 ↔ 请求 cwd"一致性；不改变任何既有路由语义。
+   */
+  resolveSessionCwdBySessionKey(sessionKey: string): string | null {
+    const sessionId = this.resolveSessionIdBySessionKey(sessionKey);
+    if (!sessionId) return null;
+    return this.store.getSession(sessionId)?.cwd?.trim() || null;
+  }
+
   private resolveSessionIdBySessionKey(sessionKey: string): string | null {
     const normalizedSessionKey = sessionKey.trim();
     if (!normalizedSessionKey) return null;

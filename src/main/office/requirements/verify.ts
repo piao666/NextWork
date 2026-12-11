@@ -1,0 +1,207 @@
+/**
+ * 产物回验器（P2.0d 最小执行契约；P2 首批支持项，非"已支持"泛称）。
+ *
+ * 首批检查器（每项：输入事实/规则/定位/实测值/uncheckable 条件见各 case 注释）：
+ *  - section.exists：产物标题含指定章节名（结构检查）；
+ *  - body.font_size：正文段落**直接** sz 事实等于目标 pt（继承不解析→uncheckable）；
+ *  - page.margins.<side>：单节 sectPr pgMar 实测 mm（多节→uncheckable）；
+ *  - field.*：值在产物全文存在（**仅存在性**；字段位置校验待 P2.2 字段映射）。
+ * 其余：语义项 needs_review（人工），无检查器项 uncheckable。
+ * 跨页表格版面检查需指定渲染器，首批不做（无渲染=uncheckable，不判通过）。
+ *
+ * bindingHash 覆盖：产物内容 + 要求文本/值/操作符/强制性 + 模板内容 + 验证器版本 + schema 版本；
+ * 任一变化→结果失效（stale），须重验。
+ */
+import { createHash } from 'crypto';
+import fs from 'fs';
+import path from 'path';
+
+import {
+  REQUIREMENTS_SCHEMA_VERSION,
+  RequirementStrength,
+  VerificationMethod,
+  VerificationStatus,
+} from '../../../shared/office/requirements/constants';
+import type {
+  Requirement,
+  RequirementsTaskReport,
+  VerificationResult,
+  VerifyBinding,
+} from '../../../shared/office/requirements/types';
+import { type EvidenceParseResult,parseDocxEvidence } from './parseAdapter';
+import { buildReport, TOOL_LIMITATIONS } from './report';
+import { CN_FONT_SIZE_PT } from './validate';
+import { loadTask, saveTaskFiles } from './workspace';
+
+export const VERIFIER_VERSION = 'p2-first-batch-1';
+const TWIPS_PER_MM = 56.6929;
+const MARGIN_TOLERANCE_MM = 0.5;
+
+function sha(buffer: Buffer): string {
+  return createHash('sha256').update(buffer).digest('hex');
+}
+
+export function computeBindingHash(
+  artifactBuffer: Buffer,
+  requirements: readonly Requirement[],
+  templateBuffer?: Buffer,
+): string {
+  return sha(Buffer.from(JSON.stringify({
+    artifact: sha(artifactBuffer),
+    requirements: requirements.map(r => [r.id, r.source.quote, r.value, r.operator, r.strength, r.unit]),
+    template: templateBuffer ? sha(templateBuffer) : null,
+    verifier: VERIFIER_VERSION,
+    schema: REQUIREMENTS_SCHEMA_VERSION,
+  })));
+}
+
+function baseResult(requirement: Requirement, method: VerificationMethod, artifactPath: string): VerificationResult {
+  return {
+    requirementId: requirement.id,
+    method,
+    status: VerificationStatus.NotChecked,
+    artifactAnchor: { kind: 'docx', bodyIndex: -1, artifactPath },
+    toolVersion: VERIFIER_VERSION,
+    checkedAt: Date.now(),
+  };
+}
+
+function checkRequirement(
+  requirement: Requirement,
+  parsed: EvidenceParseResult | null,
+  artifactPath: string,
+): VerificationResult {
+  const result = baseResult(requirement, VerificationMethod.ManualReview, artifactPath);
+  if (!parsed) {
+    result.status = VerificationStatus.Uncheckable;
+    result.limitation = '首批回验仅支持 DOCX 产物；其他格式无法检查';
+    return result;
+  }
+  const subject = requirement.subject;
+  const value = requirement.value;
+
+  if (subject === 'section.exists') {
+    result.method = VerificationMethod.SectionStructure;
+    const titles = parsed.blocks.filter(b => b.type === 'heading').map(b => b.text.trim());
+    const hit = titles.find(t => typeof value === 'string' && t.includes(value));
+    result.measuredValue = hit ?? null;
+    result.status = hit ? VerificationStatus.Passed : VerificationStatus.Failed;
+    return result;
+  }
+
+  if (subject === 'body.font_size') {
+    result.method = VerificationMethod.DocxStyleCheck;
+    const target = typeof value === 'number' ? value : typeof value === 'string' ? CN_FONT_SIZE_PT[value] : undefined;
+    if (target === undefined) {
+      result.status = VerificationStatus.Uncheckable;
+      result.limitation = '目标字号无法归一（非 pt 数值/中文字号名）';
+      return result;
+    }
+    const paragraphs = parsed.blocks.filter(b => b.type === 'paragraph');
+    if (paragraphs.length === 0) {
+      result.status = VerificationStatus.Uncheckable;
+      result.limitation = '产物无正文段落';
+      return result;
+    }
+    if (paragraphs.some(p => p.formatting?.szHalfPt === undefined)) {
+      result.status = VerificationStatus.Uncheckable;
+      result.limitation = '存在无直接字号事实的段落（样式继承不解析），首批不判通过';
+      return result;
+    }
+    const measured = [...new Set(paragraphs.map(p => (p.formatting!.szHalfPt as number) / 2))];
+    result.measuredValue = measured.join('|');
+    result.status = measured.every(pt => Math.abs(pt - target) < 1e-9)
+      ? VerificationStatus.Passed : VerificationStatus.Failed;
+    return result;
+  }
+
+  const marginMatch = /^page\.margins\.(top|bottom|left|right)$/.exec(subject);
+  if (marginMatch) {
+    result.method = VerificationMethod.PageMargins;
+    const layout = parsed.layout;
+    if (!layout || layout.sectionCount !== 1) {
+      result.status = VerificationStatus.Uncheckable;
+      result.limitation = '多节或缺少 sectPr 页边距事实，首批不判通过';
+      return result;
+    }
+    if (typeof value !== 'number') {
+      result.status = VerificationStatus.Uncheckable;
+      result.limitation = '页边距目标须为 mm 数值';
+      return result;
+    }
+    const measuredMm = layout.marginsTwips[0][marginMatch[1] as 'top' | 'bottom' | 'left' | 'right'] / TWIPS_PER_MM;
+    result.measuredValue = Number(measuredMm.toFixed(2));
+    result.status = Math.abs(measuredMm - value) <= MARGIN_TOLERANCE_MM
+      ? VerificationStatus.Passed : VerificationStatus.Failed;
+    return result;
+  }
+
+  if (subject.startsWith('field.')) {
+    result.method = VerificationMethod.FieldValue;
+    const fullText = parsed.blocks.map(b => b.text).join('\n').replace(/\s+/g, '');
+    const needle = String(value ?? '').replace(/\s+/g, '');
+    result.measuredValue = needle || null;
+    result.status = needle && fullText.includes(needle) ? VerificationStatus.Passed : VerificationStatus.Failed;
+    result.limitation = '仅存在性检查；字段位置校验待 P2.2 字段映射';
+    return result;
+  }
+
+  // 语义/资格/评分/程序类：人工复核；其余无检查器项：无法检查
+  if (['qualification', 'scoring', 'procedure', 'submission'].includes(requirement.category)
+    || requirement.strength === RequirementStrength.Unknown) {
+    result.status = VerificationStatus.NeedsReview;
+    result.limitation = '语义项须人工复核，机器不越权确认';
+    return result;
+  }
+  result.status = VerificationStatus.Uncheckable;
+  result.limitation = `首批无对应检查器：${subject}`;
+  return result;
+}
+
+export interface VerifyTaskResult {
+  report: RequirementsTaskReport;
+  results: VerificationResult[];
+  binding: VerifyBinding;
+}
+
+/** 回验入口：解析产物 → 逐项检查 → bindingHash → 与台账同快照保存 → 交付门报告。 */
+export async function verifyTask(
+  cwd: string,
+  taskId: string,
+  artifactPath: string,
+  templatePath?: string,
+): Promise<VerifyTaskResult> {
+  const files = loadTask(cwd, taskId);
+  if (!files) throw new Error(`task not found: ${taskId}`);
+  const artifactBuffer = fs.readFileSync(artifactPath);
+  const templateBuffer = templatePath ? fs.readFileSync(templatePath) : undefined;
+  const parsed = artifactPath.toLowerCase().endsWith('.docx')
+    ? await parseDocxEvidence(artifactBuffer, path.basename(artifactPath), artifactPath)
+    : null;
+  const results = files.requirements.map(r => checkRequirement(r, parsed, artifactPath));
+  const bindingHash = computeBindingHash(artifactBuffer, files.requirements, templateBuffer);
+  for (const r of results) r.bindingHash = bindingHash;
+  const binding: VerifyBinding = { bindingHash, artifactPath, templatePath, checkedAt: Date.now() };
+  files.verification = results;
+  files.verifyBinding = binding;
+  const report = buildReport(files.task, files.coverage, files.requirements, files.conflicts, TOOL_LIMITATIONS, results, bindingHash, false);
+  saveTaskFiles({ ...files, report });
+  return { report, results, binding };
+}
+
+/** 结果失效判定：当前产物/要求/模板重算哈希与已存 binding 不一致 → stale。 */
+export function isVerificationStale(files: {
+  requirements: Requirement[];
+  verifyBinding?: VerifyBinding;
+}): boolean {
+  const binding = files.verifyBinding;
+  if (!binding) return false;
+  try {
+    const artifactBuffer = fs.readFileSync(binding.artifactPath);
+    const templateBuffer = binding.templatePath ? fs.readFileSync(binding.templatePath) : undefined;
+    return computeBindingHash(artifactBuffer, files.requirements, templateBuffer) !== binding.bindingHash;
+  } catch {
+    return true; // 产物/模板不可读 = 结果失效
+  }
+}
+

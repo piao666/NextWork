@@ -2807,6 +2807,8 @@ const WIDGET_RENDERER_PLUGIN_ID = 'nextwork-widget-renderer';
  * 写进 plugins.entries 会让身份刷新触发 MCP 运行时整体重建。
  */
 const DINGTALK_GUARD_PLUGIN_ID = 'nextwork-dingtalk-guard';
+/** 要求台账守卫插件（P2.0a/2.0b）：可信身份注入 + 绕过审计。 */
+const REQUIREMENTS_GUARD_PLUGIN_ID = 'nextwork-requirements-guard';
 /**
  * 出图回调总超时：要容得下「固定模型 + 回落模型」两次尝试，每次最多 300 秒
  * （src/main/widgetRenderRuntime.ts 的 WIDGET_RENDER_ATTEMPT_TIMEOUT_MS），再留
@@ -3744,6 +3746,7 @@ export class OpenClawConfigSync {
       && isBundledPluginAvailable(WIDGET_RENDERER_PLUGIN_ID);
     // 钉钉考勤闸门：不依赖钉钉是否已连接——未连接时同样要拦（那时身份未知，闸门从严）。
     const hasDingtalkGuardPlugin = isBundledPluginAvailable(DINGTALK_GUARD_PLUGIN_ID);
+    const hasRequirementsGuardPlugin = isBundledPluginAvailable(REQUIREMENTS_GUARD_PLUGIN_ID);
     // Runtime-bundled xai extension (dist/extensions/xai): provides the Grok
     // model compat hooks (e.g. only grok-4.3 accepts reasoningEffort) plus the
     // OAuth refresh hook for credentials in the auth-profiles store. Declare
@@ -4146,6 +4149,7 @@ export class OpenClawConfigSync {
           ...(hasMediaGenPlugin ? { 'lobster-media-generation': pluginEntryWithDefault('lobster-media-generation', true) } : {}),
           ...(hasWidgetRenderPlugin ? { [WIDGET_RENDERER_PLUGIN_ID]: pluginEntryWithDefault(WIDGET_RENDERER_PLUGIN_ID, true) } : {}),
           ...(hasDingtalkGuardPlugin ? { [DINGTALK_GUARD_PLUGIN_ID]: pluginEntryWithDefault(DINGTALK_GUARD_PLUGIN_ID, true) } : {}),
+          ...(hasRequirementsGuardPlugin ? { [REQUIREMENTS_GUARD_PLUGIN_ID]: pluginEntryWithDefault(REQUIREMENTS_GUARD_PLUGIN_ID, true) } : {}),
           ...(hasModelCompatConfig
             ? {
                 [OPENCLAW_MODEL_COMPAT_PLUGIN_ID]: {
@@ -4196,6 +4200,7 @@ export class OpenClawConfigSync {
           ...(hasMediaGenPlugin ? ['lobster-media-generation'] : []),
           ...(hasWidgetRenderPlugin ? [WIDGET_RENDERER_PLUGIN_ID] : []),
           ...(hasDingtalkGuardPlugin ? [DINGTALK_GUARD_PLUGIN_ID] : []),
+          ...(hasRequirementsGuardPlugin ? [REQUIREMENTS_GUARD_PLUGIN_ID] : []),
           ...configuredWebSearchPluginIds,
           // A non-empty plugins.allow is a strict allowlist in OpenClaw
           // (manifest-owner-policy "not-in-allowlist"), so runtime-bundled

@@ -5988,7 +5988,23 @@ const startAskUserServer = async (): Promise<void> => {
     );
   }
   // 要求台账任务入口（P1）：主进程直接应答，不经渲染层编辑器。
-  runtime.setEditorToolHandler(REQUIREMENTS_MCP_ROUTE, 'OfficeRequirements', handleRequirementsToolRequest);
+  // P2.0b 强绑定：hook 注入的 sessionKey 须反查到真实会话且 cwd 一致；
+  // 无 sessionKey（hook 未加载）时回落允许清单边界（档 2，如实标注）。
+  runtime.setEditorToolHandler(REQUIREMENTS_MCP_ROUTE, 'OfficeRequirements', async request => {
+    const args = (request.args ?? {}) as Record<string, unknown>;
+    if (typeof args.sessionKey === 'string' && args.sessionKey.trim()) {
+      const trustedCwd = openClawRuntimeAdapter?.resolveSessionCwdBySessionKey(args.sessionKey) ?? null;
+      const claimedCwd = typeof args.cwd === 'string' ? args.cwd : '';
+      if (!trustedCwd || path.resolve(trustedCwd) !== path.resolve(claimedCwd)) {
+        console.warn('[OfficeRequirements] rejected injected sessionKey/cwd mismatch:', args.sessionKey);
+        return {
+          content: [{ type: 'text', text: 'session identity does not match the claimed working directory' }],
+          isError: true,
+        };
+      }
+    }
+    return handleRequirementsToolRequest(request);
+  });
   // 会话归属边界：cwd 必须属于配置的工作目录或某个真实会话的 cwd（桥请求无会话上下文的补偿控制）。
   configureRequirementsBoundary({
     getAllowedCwds: () => {

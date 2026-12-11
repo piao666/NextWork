@@ -83,6 +83,8 @@ export interface SourceBlock {
   parseMethod: ParseMethod;
   /** OCR 数字/签章/表格等标待复核 */
   needsReview?: boolean;
+  /** 直接格式事实（仅直接属性，不含继承；P2 首批回验输入） */
+  formatting?: { szHalfPt?: number; firstLineTwips?: number };
 }
 
 /** 单文件处理覆盖。"已处理"不等于"要求已全部识别"。 */
@@ -225,6 +227,15 @@ export interface RequirementsTaskReport {
   };
   /** 能力边界声明：实际工具与限制，随报告交付 */
   toolLimitations: string[];
+  /** 交付门（P2.0d）：failed 的 mandatory confirmed 要求阻止交付；缺口允许带缺口交付但须展示 */
+  deliveryGate?: {
+    blocked: boolean;
+    reasons: string[];
+    gaps: string[];
+    /** 回验绑定哈希（产物+要求+模板+规则版本+验证器版本）；不匹配=结果失效 */
+    bindingHash?: string;
+    stale?: boolean;
+  };
 }
 
 /** 任务入口请求（extract → validate → merge → report 调度）。 */
@@ -265,6 +276,14 @@ export interface PendingRelationConfirmation {
   supersededQuote: string;
   addendumQuote: string;
   createdAt: number;
+}
+
+/** 回验绑定（产物+要求+模板+验证器+schema 版本哈希；任一变化→结果失效）。 */
+export interface VerifyBinding {
+  bindingHash: string;
+  artifactPath: string;
+  templatePath?: string;
+  checkedAt: number;
 }
 
 /** 确认决定记录（与台账同快照原子提交；首决定生效，同决定幂等，反决定拒绝）。 */

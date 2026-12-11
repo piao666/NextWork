@@ -112,7 +112,7 @@ export function extractQuoteNumbers(quote: string): number[] {
 }
 
 /** 中文字号 → pt（GB/T 9704 与出版常用口径）。 */
-const CN_FONT_SIZE_PT: Record<string, number> = {
+export const CN_FONT_SIZE_PT: Record<string, number> = {
   初号: 42, 小初: 36, 一号: 26, 小一: 24, 二号: 22, 小二: 18, 三号: 16, 小三: 15,
   四号: 14, 小四: 12, 五号: 10.5, 小五: 9, 六号: 7.5, 小六: 6.5, 七号: 5.5, 八号: 5,
 };

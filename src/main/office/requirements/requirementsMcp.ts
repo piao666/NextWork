@@ -13,6 +13,7 @@ import {
 } from '../core/officeMcpServer';
 import type { VersionRelation } from './merge';
 import { getTaskReport, startTask, submitRequirements } from './taskEntry';
+import { verifyTask } from './verify';
 
 export const REQUIREMENTS_MCP_ROUTE = 'office-requirements';
 export const REQUIREMENTS_MCP_SERVER_NAME = 'office-requirements';
@@ -22,6 +23,7 @@ export const RequirementsTool = {
   StartTask: 'requirements_start_task',
   SubmitRequirements: 'requirements_submit_requirements',
   GetReport: 'requirements_get_report',
+  Verify: 'requirements_verify',
 } as const;
 export type RequirementsTool = typeof RequirementsTool[keyof typeof RequirementsTool];
 
@@ -109,6 +111,24 @@ export const REQUIREMENTS_TOOL_DEFINITIONS: readonly OfficeToolDefinition[] = [
       required: ['cwd', 'taskId'],
     },
   },
+  {
+    name: RequirementsTool.Verify,
+    description: [
+      'Verify a delivered artifact against the task ledger (P2 first-batch checkers: section.exists, body.font_size direct formatting, single-section page.margins.<side>, field.* presence-only).',
+      'Returns per-requirement VerificationResult (passed/failed/needs_review/uncheckable/not_checked), a bindingHash over artifact+requirements+template+verifier+schema versions, and a deliveryGate (failed mandatory confirmed blocks delivery; gaps allow delivery-with-gaps but must be shown).',
+      'Semantic items stay needs_review; unsupported checks stay uncheckable; no renderer = layout checks uncheckable, never passed.',
+    ].join(' '),
+    inputSchema: {
+      type: 'object',
+      properties: {
+        cwd: { type: 'string' },
+        taskId: { type: 'string' },
+        artifactPath: { type: 'string', description: 'Absolute path of the delivered artifact (first batch: .docx).' },
+        templatePath: { type: 'string', description: 'Optional template path included in the binding hash.' },
+      },
+      required: ['cwd', 'taskId', 'artifactPath'],
+    },
+  },
 ];
 
 function textResult(value: unknown): EditorToolResponse {
@@ -145,6 +165,15 @@ export async function handleRequirementsToolRequest(request: EditorToolRequest):
             expectedVersion: typeof args.expectedVersion === 'number' ? args.expectedVersion : undefined,
             confirmReplace: args.confirmReplace === true,
           },
+        );
+        return textResult(result);
+      }
+      case RequirementsTool.Verify: {
+        const result = await verifyTask(
+          String(args.cwd ?? ''),
+          String(args.taskId ?? ''),
+          String(args.artifactPath ?? ''),
+          typeof args.templatePath === 'string' ? args.templatePath : undefined,
         );
         return textResult(result);
       }

@@ -1,0 +1,13 @@
+{
+  "id": "nextwork-requirements-guard",
+  "name": "NextWork Requirements Guard",
+  "description": "Trusted session-identity injection for requirements ledger tools; bypass audit for office-source parsing.",
+  "activation": {
+    "onStartup": true
+  },
+  "configSchema": {
+    "type": "object",
+    "additionalProperties": false,
+    "properties": {}
+  }
+}

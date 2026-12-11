@@ -33,6 +33,8 @@ export interface EvidenceParseResult {
   document: SourceDocument;
   blocks: SourceBlock[];
   coverage: SourceCoverage;
+  /** 节级页面设置（直接 sectPr；多节时回验页边距判 uncheckable） */
+  layout?: { sectionCount: number; marginsTwips: Array<{ top: number; bottom: number; left: number; right: number }> };
 }
 
 export const DEFAULT_DOCX_ENTRY_LIMIT = 2000;
@@ -101,6 +103,29 @@ function findChild(nodes: OrderedNode[], tag: string): OrderedNode | undefined {
   return nodes.find(n => nodeTag(n) === tag);
 }
 
+/** 直接格式事实（仅直接属性；继承不解析，缺失=undefined，回验据此判 uncheckable）。 */
+function paraFormatting(pChildren: OrderedNode[]): { szHalfPt?: number; firstLineTwips?: number } {
+  const out: { szHalfPt?: number; firstLineTwips?: number } = {};
+  const ppr = findChild(pChildren, 'pPr');
+  if (ppr) {
+    const ind = findChild(nodeChildren(ppr), 'ind');
+    const firstLine = ind ? nodeAttr(ind, 'firstLine') : undefined;
+    if (firstLine !== undefined && /^\d+$/.test(firstLine)) out.firstLineTwips = Number(firstLine);
+  }
+  for (const run of pChildren.filter(n => nodeTag(n) === 'r')) {
+    const runChildren = nodeChildren(run);
+    const t = findChild(runChildren, 't');
+    const tText = t ? collectText(nodeChildren(t)) : '';
+    if (!tText.trim()) continue;
+    const rpr = findChild(runChildren, 'rPr');
+    const sz = rpr ? findChild(nodeChildren(rpr), 'sz') : undefined;
+    const val = sz ? nodeAttr(sz, 'val') : undefined;
+    if (val !== undefined && /^\d+$/.test(val)) out.szHalfPt = Number(val);
+    break;
+  }
+  return out;
+}
+
 function headingLevelOf(pChildren: OrderedNode[]): number | null {
   const ppr = findChild(pChildren, 'pPr');
   if (!ppr) return null;
@@ -129,6 +154,7 @@ interface DocxWalkState {
   sectionPath: string[];
   unknownStructures: Set<string>;
   tableCounter: number;
+  marginsTwips: Array<{ top: number; bottom: number; left: number; right: number }>;
 }
 
 function walkTable(
@@ -234,7 +260,7 @@ export async function parseDocxEvidence(
   const bodyNode = documentNode ? findChild(nodeChildren(documentNode), 'body') : undefined;
   if (!bodyNode) return failed('缺少 w:body');
 
-  const state: DocxWalkState = { blocks: [], sectionPath: [], unknownStructures: new Set(), tableCounter: 0 };
+  const state: DocxWalkState = { blocks: [], sectionPath: [], unknownStructures: new Set(), tableCounter: 0, marginsTwips: [] };
   let bodyIndex = 0;
   for (const child of nodeChildren(bodyNode)) {
     const tag = nodeTag(child);
@@ -256,6 +282,7 @@ export async function parseDocxEvidence(
           sectionPath: level !== null ? state.sectionPath.slice(0, level - 1) : [...state.sectionPath],
           anchor: { kind: BlockAnchorKind.Docx, bodyIndex },
           parseMethod: ParseMethod.Native,
+          formatting: paraFormatting(children),
         });
       }
       bodyIndex += 1;
@@ -264,7 +291,15 @@ export async function parseDocxEvidence(
       walkTable(children, bodyIndex, [state.tableCounter], state);
       bodyIndex += 1;
     } else if (tag === 'sectPr') {
-      // 节属性：版式事实归 extract_layout_facts 适配器，这里不产块
+      // 节级页面设置：直接 pgMar 事实（回验页边距输入；多节判 uncheckable）
+      const pgMar = findChild(children, 'pgMar');
+      if (pgMar) {
+        const num = (name: string): number => {
+          const v = nodeAttr(pgMar, name);
+          return v !== undefined && /^-?\d+$/.test(v) ? Number(v) : 0;
+        };
+        state.marginsTwips.push({ top: num('top'), bottom: num('bottom'), left: num('left'), right: num('right') });
+      }
     } else if (UNKNOWN_STRUCTURE_TAGS.has(tag)) {
       state.unknownStructures.add(tag);
       const text = collectText(children);
@@ -319,6 +354,7 @@ export async function parseDocxEvidence(
       readFailureReason: partial ? `存在未完整支持的结构：${unknownList.join('、')}（文本已按纯文本提取，标待复核）` : undefined,
     },
     blocks: state.blocks,
+    layout: { sectionCount: state.marginsTwips.length, marginsTwips: state.marginsTwips },
     coverage: {
       sourceId: '',
       blocksTotal: state.blocks.length,
