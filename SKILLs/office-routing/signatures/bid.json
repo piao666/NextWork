@@ -9,14 +9,14 @@
     "出现「招标编号、投标人、评标办法、实质性响应、废标」等要素"
   ],
   "p5Handoff": {
-    "note": "本文件当前只有版式基线（P4 交付）。领域判据（63 项检查器、废标条款抽取、评分点映射）由 P5 的 L3 bid-expert 填充，落盘位置：SKILLs/bid-expert/。P5 只往下面判据槽位里填，不改本文件的版式字段。",
-    "ownerSkill": "bid-expert",
-    "migrateFrom": "E:/N-log/out/bid-pipeline/checker/",
+    "note": "本文件是只读通用版式基线（P4 交付），不存放单次任务的要求、评分映射或章节顺序；单次任务数据保存在隔离的任务工作区，运行时与本基线合并，禁止写回本文件。领域判据资源（通用废标风险检查项、实质性响应检查项、评分点映射能力）默认落盘 SKILLs/office-routing/domain/bid/，随技能整目录同步分发；由 P0 资源可达性与实际触发实验验证，若 pdf/docx/office-routing 入口无法可靠加载，按实验结果调整位置并同步更新本节指向。判据槽位只承载通用能力内容，键名与形状保持兼容。",
+    "ownerSkill": "office-routing",
+    "migrateFrom": "E:/N-log/out/bid-pipeline/checker/（历史来源，未核实，仅作迁移参考）",
     "slots": [
-      "checklist.disqualification  —— 废标/否决性条款清单（P5 填）",
-      "checklist.substantive      —— 实质性响应项（P5 填）",
-      "scoringMap                 —— 评分点 → 章节映射（P5 填）",
-      "sections.requiredOutline   —— 招标文件要求的章节顺序（P5 从招标文件解析填）"
+      "checklist.disqualification  —— 通用废标/否决性风险检查项（领域包填通用判据；单次任务的废标条款从招标文件抽取后存任务工作区）",
+      "checklist.substantive      —— 通用实质性响应检查项（领域包填通用判据；单次任务响应项存任务工作区）",
+      "scoringMap                 —— 通用评分点 → 章节映射能力（单次任务评分映射存任务工作区，不写回本文件）",
+      "sections.requiredOutline   —— 通用章节结构能力描述（单次任务要求的章节顺序从招标文件解析后存任务工作区，不在此填充）"
     ]
   },
   "page": {
@@ -149,7 +149,7 @@
     ],
     "disqualification": [],
     "substantive": [],
-    "note": "disqualification / substantive 两个槽位留空，P5 从 bid-pipeline/checker 的 63 项判据迁入。当前阶段只做版式，不做废标判定。"
+    "note": "disqualification / substantive 两个槽位留空，待领域包（SKILLs/office-routing/domain/bid/）填入通用判据；单次任务判据存任务工作区，不写回本文件。当前阶段只做版式，不做废标判定。"
   },
   "scoringMap": null
 }

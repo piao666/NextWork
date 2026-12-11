@@ -1,0 +1,97 @@
+{
+  "task": {
+    "taskId": "req-c63ec047",
+    "schemaVersion": 1,
+    "status": "partial",
+    "workspacePath": "/tmp/p1-samples/.office-requirements/req-c63ec047",
+    "documents": [
+      {
+        "id": "src-1",
+        "fileName": "招标样例.docx",
+        "path": "/tmp/p1-samples/招标样例.docx",
+        "contentHash": "sha256:7758a3de38ef2901c3bd475c5295e0fc603b82cdb6bb40e3c6f1e4e7ed2db78d",
+        "role": "primary_requirements",
+        "format": "docx",
+        "readStatus": "parsed"
+      }
+    ],
+    "createdAt": 1796897225454,
+    "updatedAt": 1796897447028,
+    "retryCount": 0,
+    "errors": [
+      {
+        "stage": "validate",
+        "errorClass": "schema_invalid",
+        "message": "category 非法: formatting",
+        "retryable": false,
+        "requirementId": "req-font-size"
+      },
+      {
+        "stage": "validate",
+        "errorClass": "schema_invalid",
+        "message": "operator 非法: eq",
+        "retryable": false,
+        "requirementId": "req-font-size"
+      },
+      {
+        "stage": "validate",
+        "errorClass": "schema_invalid",
+        "message": "category 非法: commercial",
+        "retryable": false,
+        "requirementId": "req-bid-security"
+      },
+      {
+        "stage": "validate",
+        "errorClass": "schema_invalid",
+        "message": "operator 非法: eq",
+        "retryable": false,
+        "requirementId": "req-bid-security"
+      },
+      {
+        "stage": "validate",
+        "errorClass": "schema_invalid",
+        "message": "operator 非法: eq",
+        "retryable": false,
+        "requirementId": "req-submission-deadline"
+      }
+    ]
+  },
+  "coverage": [
+    {
+      "sourceId": "src-1",
+      "blocksTotal": 4
+    }
+  ],
+  "requirementStats": {
+    "total": 3,
+    "byStatus": {
+      "proposed": 0,
+      "confirmed": 3,
+      "needs_review": 0,
+      "conflicted": 0
+    },
+    "byCategory": {
+      "format": 1,
+      "procedure": 1,
+      "submission": 1
+    },
+    "mandatoryConfirmed": 3
+  },
+  "conflicts": [],
+  "needsReview": [],
+  "verificationSummary": {
+    "checked": 0,
+    "passed": 0,
+    "failed": 0,
+    "needsReview": 0,
+    "uncheckable": 0,
+    "notApplicable": 0,
+    "notChecked": 3
+  },
+  "toolLimitations": [
+    "DOCX 锚点为正文块序号/表格坐标，无渲染页码（未渲染不虚构页码）",
+    "PDF 锚点为页号，无表格坐标；扫描件无 OCR（本机 tesseract/pytesseract 缺失），标待复核",
+    "PDF 超过 maxPages 截断、DOCX 超过条目上限失败均记入覆盖报告",
+    "语义响应、法律判断、签章真实性只能人工复核，不自动判定废标"
+  ]
+}

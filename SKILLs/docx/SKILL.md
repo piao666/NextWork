@@ -7,6 +7,13 @@ license: Complete terms in LICENSE.txt
 
 # DOCX creation, editing, and analysis
 
+> **任务分类第一步（先于一切族判定）**：用户要「提取要求 / 逐条核对规范 / 做响应矩阵 / 合规审查」
+> （招标、合同、投稿规范等）——这是**要求提取任务**，必须读 `$SKILLS_ROOT/office-routing/SKILL.md`
+> 的「要求提取任务」节与领域包（招标 → `$SKILLS_ROOT/office-routing/domain/bid/workflow.md`），
+> 用 `requirements_*` 工具建结构化台账（有 taskId 与 report 才算完成）。
+> **禁止按"阅读族"直接读内容作答，禁止 exec/脚本手工解析替代台账。**
+> 只有纯内容阅读（「这份文档讲什么」「提取第 2 章文本」）才走阅读族。
+
 > **环境判定先跑预检（F-09，2026-12-02）**：`python "$SKILLS_ROOT/office-base/scripts/preflight.py" --json` 一次跑完解释器/模块/Node/系统工具探测，**以其 JSON 输出为准，不要自行多轮探路**；模块可用性看 `recommended_python_for`（任一解释器带该模块即可用，用对应 python 路径调用）；仅当所有解释器都缺才走替代路径，不现场 pip/npm install。
 
 <!-- nextclaw-mod: 2026-11-27 生成族收口到 L2。实测事故：路由把「起草合同」判给 docx（Selected docx），
@@ -291,6 +298,11 @@ license: Complete terms in LICENSE.txt
 手抄参数抄漏一个就漂。
 
 **本技能负责的是**：编辑族（改既有 docx）、阅读族（读内容）、以及 L2 明确指回来的底层能力调用。
+
+**要求提取类任务**（「提取这份招标文件/合同/规范的要求」「逐条核对」「做响应矩阵」）：
+先读 `$SKILLS_ROOT/office-routing/SKILL.md` 的「要求提取任务」节与对应领域包
+（招标 → `$SKILLS_ROOT/office-routing/domain/bid/workflow.md`），用 `requirements_*` 工具建带原文证据的台账；
+不要只输出一段散文总结；**必须用 requirements_* 工具建台账（有 taskId 与 report 才算完成），禁止 exec/脚本手工解析替代**。单次任务数据存任务工作区，禁止写回共享签名基线。
 
 <!-- nextclaw-mod: 2026-12-01 W6 执行缺口：判族逃逸硬口径。评测 D4c 实证：模型把「用户给了
      显式版式参数」误当成「无版式要求 / 非正式」，援引下表 throwaway 行绕开 office-routing，

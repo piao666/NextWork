@@ -79,6 +79,19 @@ L0 底座      office-base/（validate / normalize / content_assert / geometry /
 
 - 不产出文件。除非用户明确要「整理成一份摘要 Word」——那时转成生成族（S2 → S3，因为摘要内容是你写的，S1 可以并进去）。
 
+### 要求提取任务 —— 走领域包 + 要求台账（2026-12-10 登记）
+
+「提取这份招标文件的要求」「按这份投稿规范逐条核对」「招标要求做成响应矩阵」——
+这不是普通阅读族：要产出**带原文证据的结构化台账**，走领域包流程：
+
+1. 判文种选领域包：招标/投标 → `domain/bid/`（合同/学术包 P3 起）。先读 `domain/<文种>/manifest.json` 与 `workflow.md`。
+2. 用 `requirements_start_task` / `requirements_submit_requirements` / `requirements_get_report` 工具
+   （office-requirements MCP，主进程应答）建任务、提交要求、取报告。枚举与状态语义见 `domain/bid/output-schema.md`。
+3. **任务隔离**：单次任务的要求、评分映射、章节顺序只存 `<cwd>/.office-requirements/<taskId>/`；
+   `signatures/*.json` 是只读通用基线，**禁止写回**；领域包只承载通用判据与流程。
+4. 覆盖缺口（缺页/缺附件/截断/扫描件）、冲突、待人工确认项必须向用户展示；不自动判定废标。
+5. docx/pdf 技能收到此类任务时同样指向本节约定（见各技能 SKILL.md 的指针）。
+
 ### 越界判断（不要抢别的技能的活）
 
 | 目标格式 | 走向 |
@@ -758,4 +771,4 @@ office-routing/
 | `docx` | 底层能力提供方：新建用 docx-js、编辑用 unpack+zip。本技能生成族走 S3（html-to-docx）而非 docx-js——因为 S3 有三道门禁兜底；`docx` 的 docx-js 路线用于编辑族与 pptx 类结构化生成 |
 | `office-base` | L0 底座，本技能**只调用不修改** |
 | `pptx` / `xlsx` / `pdf` | 各自格式的独立链路，本技能不接管 |
-| `bid-expert`（P5 起） | L3 领域层，往 `signatures/bid.json` 的判据槽位里填内容 |
+| `domain/bid/`（领域资源，P1 起） | L3 领域判据默认落本技能内 `domain/bid/`（2026-12-10 裁决，P0 实验验证可达性，不可靠时按结果调整）；往 `signatures/bid.json` 判据槽位填**通用**判据；单次任务的要求、评分映射、章节顺序存任务工作区，禁止写回共享基线 |

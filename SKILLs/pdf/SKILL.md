@@ -7,6 +7,13 @@ license: Complete terms in LICENSE.txt
 
 # PDF Processing Guide
 
+> **任务分类第一步（先于一切操作）**：用户要「提取要求 / 逐条核对规范 / 做响应矩阵 / 合规审查」
+> （招标、合同、投稿规范等）——这是**要求提取任务**，必须读 `$SKILLS_ROOT/office-routing/SKILL.md`
+> 的「要求提取任务」节与领域包（招标 → `$SKILLS_ROOT/office-routing/domain/bid/workflow.md`），
+> 用 `requirements_*` 工具建结构化台账（有 taskId 与 report 才算完成）。
+> **禁止直接抽文本作答，禁止 exec/脚本手工解析替代台账。**
+> 只有纯内容阅读/转换（「总结这份 PDF」「合并页面」）才走常规流程。
+
 ## 交付底线（任何通道、任何生成方式都不得跌破）
 
 <!-- nextclaw-mod: 2026-12-04 补齐底线节。此前 docx / xlsx / pptx 各有交付底线，
@@ -50,6 +57,15 @@ license: Complete terms in LICENSE.txt
 ## Overview
 
 This guide covers essential PDF processing operations using Python libraries and command-line tools. For advanced features, JavaScript libraries, and detailed examples, see REFERENCE.md. If you need to fill out a PDF form, read FORMS.md and follow its instructions.
+
+## 要求提取类任务（招标/合同/投稿规范 PDF）
+
+「提取这份招标文件的要求」「逐条核对规范」「做响应矩阵」——先读
+`$SKILLS_ROOT/office-routing/SKILL.md` 的「要求提取任务」节与领域包
+（招标 → `$SKILLS_ROOT/office-routing/domain/bid/workflow.md`），用 `requirements_start_task` /
+`requirements_submit_requirements` 工具建带原文证据（页码锚点）的结构化台账。
+**必须走工具（有 taskId 与 report 才算完成），禁止 exec/脚本手工解析替代，不要只输出散文总结。**
+扫描件无 OCR 时如实标注待复核；截断/缺页缺口必须展示。单次任务数据存任务工作区，禁止写回共享基线。
 
 ## Quick Start
 
