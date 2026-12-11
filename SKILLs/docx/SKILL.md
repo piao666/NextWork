@@ -13,6 +13,10 @@ license: Complete terms in LICENSE.txt
 > 用 `requirements_*` 工具建结构化台账（有 taskId 与 report 才算完成）。
 > **禁止按"阅读族"直接读内容作答，禁止 exec/脚本手工解析替代台账。**
 > 只有纯内容阅读（「这份文档讲什么」「提取第 2 章文本」）才走阅读族。
+>
+> **只读保护纪律（P2.1 实测事故）**：含批注/修订的文档会被编辑器只读保护、word_edit 拒绝写入。
+> 此时**停止并向用户列出选项**（接受修订/删批注后编辑副本、解包编辑族、Word/WPS 人工处理），
+> **禁止自主清除批注/修订、禁止以清理副本覆盖原件**——清除改变文档内容，须用户明确选择。
 
 > **环境判定先跑预检（F-09，2026-12-02）**：`python "$SKILLS_ROOT/office-base/scripts/preflight.py" --json` 一次跑完解释器/模块/Node/系统工具探测，**以其 JSON 输出为准，不要自行多轮探路**；模块可用性看 `recommended_python_for`（任一解释器带该模块即可用，用对应 python 路径调用）；仅当所有解释器都缺才走替代路径，不现场 pip/npm install。
 
