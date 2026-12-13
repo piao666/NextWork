@@ -93,7 +93,9 @@ L0 底座      office-base/（validate / normalize / content_assert / geometry /
 5. docx/pdf 技能收到此类任务时同样指向本节约定（见各技能 SKILL.md 的指针）。
 6. **格式边界**：`.doc`/`.wps`/`.rtf` 等老格式只能如实报告"暂不支持，请提供 docx/pdf"，禁止 textutil /
    libreoffice / pandoc 转换后把转换产物冒充来源；格式/字号/边距核对只走 `requirements_verify`，
-   禁止 exec 手写脚本判格式；`signatures/*.json` 是**生成基线不是合规标准**，不得拿去否定用户文档。
+   禁止 exec 手写脚本判格式；`signatures/*.json` 是**生成基线不是合规标准**，不得拿去否定用户文档；
+   **扫描件/无文本层 PDF 也必须先 `requirements_start_task` 登记 reviewPages 缺口，禁止绕台账改用
+   OCR/pypdf/pdfplumber 等 exec 手写读取**。
 
 ### 越界判断（不要抢别的技能的活）
 

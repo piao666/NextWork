@@ -9,6 +9,9 @@
   工具建立结构化台账**。禁止用 exec/脚本手工解析 docx/pdf 替代台账流程，禁止只交散文总结或
   自写 markdown"台账"文件——没有 taskId 与工具返回的 report 就不算完成提取。
 - 工具不可用/报错时：如实报告错误并停止，不得自行绕行为"等效手工流程"。
+- **扫描件/无文本层 PDF 也必须先建台账**：`requirements_start_task` 会把扫描页登记为 coverage 缺口
+  （reviewPages），在台账框架内如实报"待复核"。**禁止因工具读不出内容就放弃台账、改用 pypdf/pdfplumber/
+  OCR/Swift/view_image 等 exec 手写链路读取文档**；手写链路读出的内容不计入台账，也不构成交付报告。
 - 交付必须包含 taskId 与 report 的关键字段（覆盖/统计/冲突/待复核）。
 - **来源格式边界（拦截）**：`.doc`/`.wps`/`.rtf` 等非 docx/pdf 的老格式或不支持的载体，只能如实报告
   "暂不支持该格式，请提供 .docx/.pdf"，**禁止用 textutil / libreoffice / pandoc / antiword 等工具自行
