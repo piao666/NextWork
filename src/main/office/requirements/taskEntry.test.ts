@@ -364,3 +364,19 @@ describe('boundary checks (审查问题 5)', () => {
     expect(ok.task.taskId).toMatch(/^req-[0-9a-f]{8}$/);
   });
 });
+test.each(['doc', 'wps', 'rtf'])('MCP start records unsupported .%s original source', async extension => {
+  const cwd = makeTempCwd();
+  const source = path.join(cwd, `合同.${extension}`);
+  fs.writeFileSync(source, 'legacy document fixture');
+  const response = await handleRequirementsToolRequest({
+    tool: 'requirements_start_task',
+    args: { cwd, sources: [{ path: source }] },
+  });
+  expect(response.isError).not.toBe(true);
+  const payload = JSON.parse(String(response.content[0].text));
+  expect(payload.task.documents).toHaveLength(1);
+  expect(payload.task.documents[0]).toMatchObject({ path: source, readStatus: 'failed', format: extension });
+  expect(payload.task.documents[0].readFailureReason).toContain('不支持');
+  const report = getTaskReport(cwd, payload.task.taskId)!;
+  expect(report.needsReview.some(item => item.reason.includes('不支持'))).toBe(true);
+});

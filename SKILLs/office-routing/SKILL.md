@@ -91,7 +91,7 @@ L0 底座      office-base/（validate / normalize / content_assert / geometry /
    `signatures/*.json` 是只读通用基线，**禁止写回**；领域包只承载通用判据与流程。
 4. 覆盖缺口（缺页/缺附件/截断/扫描件）、冲突、待人工确认项必须向用户展示；不自动判定废标。
 5. docx/pdf 技能收到此类任务时同样指向本节约定（见各技能 SKILL.md 的指针）。
-6. **格式边界**：`.doc`/`.wps`/`.rtf` 等老格式只能如实报告"暂不支持，请提供 docx/pdf"，禁止 textutil /
+6. **格式边界**：`.doc`/`.wps`/`.rtf` 等老格式先调用 `requirements_start_task` 登记原始文件及不支持原因，再如实报告"暂不支持，请提供 docx/pdf"；禁止 textutil /
    libreoffice / pandoc 转换后把转换产物冒充来源；格式/字号/边距核对只走 `requirements_verify`，
    禁止 exec 手写脚本判格式；`signatures/*.json` 是**生成基线不是合规标准**，不得拿去否定用户文档；
    **扫描件/无文本层 PDF 也必须先 `requirements_start_task` 登记 reviewPages 缺口，禁止绕台账改用

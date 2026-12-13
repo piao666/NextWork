@@ -76,6 +76,19 @@ describe('resolveTurnCapabilities', () => {
     expect(resolveTurnCapabilities({ prompt })).toContain(TurnCapability.FileDelivery);
   });
 
+  test.each([
+    '请提取合同.doc中的条款',
+    '提取招标文件.wps里的要求',
+    '请审阅合同.rtf',
+    'Extract obligations from contract.DOC',
+  ])('loads Office capability for legacy document requests: %s', prompt => {
+    expect(resolveTurnCapabilities({ prompt })).toContain(TurnCapability.Office);
+  });
+
+  test('does not match longer filename extensions as legacy formats', () => {
+    expect(resolveTurnCapabilities({ prompt: '查看 notes.docarchive' })).not.toContain(TurnCapability.Office);
+  });
+
   test('routes PDF mentions to the office capability without an explicit skill selection', () => {
     // 2026-11-26 P1-5：OFFICE_SKILL_IDS 已含 pdf，但未显式选技能时 PDF 专名不触发 Office 段。
     // 「总结 / 读取 / 分析 PDF」是读取不是产出：进 ACTION，不该顺带要求 FileDelivery。

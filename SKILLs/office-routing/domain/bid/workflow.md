@@ -13,8 +13,8 @@
   （reviewPages），在台账框架内如实报"待复核"。**禁止因工具读不出内容就放弃台账、改用 pypdf/pdfplumber/
   OCR/Swift/view_image 等 exec 手写链路读取文档**；手写链路读出的内容不计入台账，也不构成交付报告。
 - 交付必须包含 taskId 与 report 的关键字段（覆盖/统计/冲突/待复核）。
-- **来源格式边界（拦截）**：`.doc`/`.wps`/`.rtf` 等非 docx/pdf 的老格式或不支持的载体，只能如实报告
-  "暂不支持该格式，请提供 .docx/.pdf"，**禁止用 textutil / libreoffice / pandoc / antiword 等工具自行
+- **来源格式边界**：`.doc`/`.wps`/`.rtf` 等非 docx/pdf 的老格式或不支持的载体，先用
+  `requirements_start_task` 登记原始文件及读取失败，再基于报告如实说明"暂不支持该格式，请提供 .docx/.pdf"；**禁止用 textutil / libreoffice / pandoc / antiword 等工具自行
   转换后，把转换产物当作原有文件的来源提交台账**——转换会丢版面、套默认值，产物的字号、边距、
   页面尺寸均不可信。是否转换由用户决定，不由模型代劳。
 - **格式核对必须走 `requirements_verify`**：字号/边距/章节/字段的核对只允许用 `requirements_verify`
