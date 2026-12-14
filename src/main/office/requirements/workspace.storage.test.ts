@@ -7,7 +7,7 @@ import os from 'os';
 import path from 'path';
 import { afterEach, describe, expect, test } from 'vitest';
 
-import { ExtractionStatus, RequirementsTaskStatus, SourceDocumentRole } from '../../../shared/office/requirements/constants';
+import { ExtractionStatus, REQUIREMENTS_SCHEMA_VERSION, RequirementsTaskStatus, SourceDocumentRole } from '../../../shared/office/requirements/constants';
 import type { ProposedRequirement } from '../../../shared/office/requirements/types';
 import { getTaskReport, startTask, submitRequirements } from './taskEntry';
 import { loadTask } from './workspace';
@@ -148,7 +148,7 @@ describe('v2 -> v3 migration revalidates ALL items (审查问题 1)', () => {
 
     // 加载触发迁移：全部按 v3 重验——REQ-FONT 仍 confirmed，REQ-V2（gte 方向不符）降级
     const migrated = getTaskReport(cwd, started.task.taskId)!;
-    expect(migrated.task.schemaVersion).toBe(5);
+    expect(migrated.task.schemaVersion).toBe(REQUIREMENTS_SCHEMA_VERSION);
     expect(migrated.requirementStats.byStatus[ExtractionStatus.Confirmed]).toBe(1);
     expect(migrated.requirementStats.byStatus[ExtractionStatus.NeedsReview]).toBe(1);
     const reqsAfter = loadTask(cwd, started.task.taskId)!.requirements;
@@ -163,7 +163,7 @@ describe('v2 -> v3 migration revalidates ALL items (审查问题 1)', () => {
     expect(afterPartial.find(r => r.id === 'REQ-V2')!.extractionStatus).toBe(ExtractionStatus.NeedsReview);
     // 再次读取一致
     const reread = getTaskReport(cwd, started.task.taskId)!;
-    expect(reread.task.schemaVersion).toBe(5);
+    expect(reread.task.schemaVersion).toBe(REQUIREMENTS_SCHEMA_VERSION);
     expect(reread.task.status).toBe(RequirementsTaskStatus.Partial);
   });
 });

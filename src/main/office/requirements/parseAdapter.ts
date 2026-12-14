@@ -12,6 +12,7 @@
  */
 import { createHash } from 'crypto';
 import { XMLParser, XMLValidator } from 'fast-xml-parser';
+import { unzipSync } from 'fflate';
 import JSZip from 'jszip';
 import path from 'path';
 
@@ -37,6 +38,7 @@ export interface EvidenceParseResult {
   layout?: { sectionCount: number; marginsTwips: Array<{ top: number | null; bottom: number | null; left: number | null; right: number | null } | null> };
 }
 
+export const MAX_SYNC_DOCX_BYTES = 32 * 1024 * 1024;
 export const DEFAULT_DOCX_ENTRY_LIMIT = 2000;
 export const DEFAULT_PDF_MAX_PAGES = 200;
 
@@ -83,32 +85,29 @@ function nodeAttr(node: OrderedNode, name: string): string | undefined {
   return node[':@']?.[`@_${name}`];
 }
 
-/** 收集子树内全部可见文本（任意深度，含嵌套结构）。
- * 审查 D + 复核 P0-4：跳过删除修订文本（delText）、域指令（instrText）、移出修订（moveFrom）
- * ——均为历史/指令/移出内容，不得作为当前视图的可引用证据；
- * AlternateContent 只取一个可支持分支（Choice 优先），不把相同内容拼两份。 */
-function collectText(nodes: OrderedNode[]): string {
-  let out = '';
+/** 在解析树上统一选择现行内容。保留空行节点，以免后续单元格坐标前移。 */
+function selectCurrentView(nodes: OrderedNode[]): void {
   for (const node of nodes) {
     const tag = nodeTag(node);
-    if (tag === '#text') {
-      out += String(node['#text'] ?? '');
-    } else if (tag === 't') {
-      out += collectText(nodeChildren(node));
-    } else if (tag === 'delText' || tag === 'instrText' || tag === 'moveFrom') {
-      // 删除修订文本 / 域指令 / 移出修订：不进当前视图
+    if (tag === '#text') continue;
+    const children = nodeChildren(node);
+    const props = tag === 'tr' && findChild(children, 'trPr');
+    if (tag === 'del' || tag === 'moveFrom' || tag === 'delText' || tag === 'instrText'
+      || (props && findChild(nodeChildren(props), 'del'))) {
+      node[tag] = [];
       continue;
-    } else if (tag === 'AlternateContent') {
-      // 兼容分支：只取 Choice，无 Choice 才取 Fallback，避免重复内容
-      const children = nodeChildren(node);
-      const choice = children.find(c => nodeTag(c) === 'Choice');
-      const fallback = children.find(c => nodeTag(c) === 'Fallback');
-      out += collectText(nodeChildren(choice ?? fallback ?? node));
-    } else {
-      out += collectText(nodeChildren(node));
     }
+    if (tag === 'AlternateContent') {
+      const selected = findChild(children, 'Choice') ?? findChild(children, 'Fallback');
+      node[tag] = selected ? nodeChildren(selected) : [];
+    }
+    selectCurrentView(nodeChildren(node));
   }
-  return out;
+}
+
+function collectText(nodes: OrderedNode[]): string {
+  return nodes.map(node => nodeTag(node) === '#text'
+    ? String(node['#text'] ?? '') : collectText(nodeChildren(node))).join('');
 }
 
 function findChild(nodes: OrderedNode[], tag: string): OrderedNode | undefined {
@@ -362,9 +361,38 @@ export async function parseDocxEvidence(
       truncation: { limit: entryLimit, actual: entries.length, unit: 'zip-entries' },
     });
   }
-  const documentXml = zip.file('word/document.xml');
-  if (!documentXml) return failed('缺少 word/document.xml');
-  const xml = await documentXml.async('string');
+  const parts = new Map<string, string>();
+  for (const entry of entries.filter(name => DOCX_PART.test(name))) {
+    parts.set(entry, await zip.file(entry)!.async('string'));
+  }
+  return parseDocxParts(parts, baseDoc);
+}
+
+const DOCX_PART = /^word\/(document|(?:header|footer)\d*|footnotes|endnotes)\.xml$/;
+
+/** 旧快照同步加载时只展开证据部件，大文件需重新发起异步提取。 */
+export function rebuildDocxEvidence(buffer: Buffer, source: SourceDocument): EvidenceParseResult {
+  if (sha256Of(buffer) !== source.contentHash) throw new Error('来源内容已变化');
+  let count = 0;
+  let bytes = 0;
+  const selected = unzipSync(buffer, { filter: entry => {
+    if (++count > DEFAULT_DOCX_ENTRY_LIMIT) throw new Error('来源条目过多');
+    if (!DOCX_PART.test(entry.name)) return false;
+    bytes += entry.originalSize;
+    if (bytes > MAX_SYNC_DOCX_BYTES) throw new Error('证据部件过大');
+    return true;
+  } });
+  const parts = new Map(Object.entries(selected).map(([name, data]) => [name, Buffer.from(data).toString('utf8')]));
+  return parseDocxParts(parts, source);
+}
+
+function parseDocxParts(parts: Map<string, string>, baseDoc: SourceDocument): EvidenceParseResult {
+  const failed = (readFailureReason: string): EvidenceParseResult => ({
+    document: { ...baseDoc, readStatus: SourceReadStatus.Failed, readFailureReason },
+    blocks: [], coverage: { sourceId: baseDoc.id, blocksTotal: 0 },
+  });
+  const xml = parts.get('word/document.xml');
+  if (!xml) return failed('缺少 word/document.xml');
   const validation = XMLValidator.validate(xml);
   if (validation !== true) {
     return failed(`document.xml 非良构 XML: ${JSON.stringify(validation.err)}`);
@@ -383,6 +411,8 @@ export async function parseDocxEvidence(
   const state: DocxWalkState = { blocks: [], sectionPath: [], unreadCarriers: new Set(), degradedCarriers: new Set(), tableCounter: 0, marginsTwips: [] };
   // 审查五轮 1：全树递归登记内容载体（顶层/表格/段落内部均覆盖）
   scanContentCarriers(parsed, state.unreadCarriers, state.degradedCarriers);
+  const revision = scanRevisionsAndCarriers(parsed);
+  selectCurrentView(parsed);
   let bodyIndex = 0;
   for (const child of nodeChildren(bodyNode)) {
     const tag = nodeTag(child);
@@ -440,16 +470,19 @@ export async function parseDocxEvidence(
   }
 
   // 页眉/页脚：独立 part 锚点（bodyIndex=-1）
-  for (const entry of entries) {
+  for (const [entry, partXml] of parts) {
     const partMatch = /^word\/(header|footer)(\d*)\.xml$/.exec(entry);
     if (!partMatch) continue;
-    const partXml = await zip.file(entry)!.async('string');
     if (XMLValidator.validate(partXml) !== true) {
       state.unreadCarriers.add(`${partMatch[1]}${partMatch[2]}(非良构，解析失败)`);
       continue;
     }
     const partParsed = xmlParser.parse(partXml) as OrderedNode[];
     scanContentCarriers(partParsed, state.unreadCarriers, state.degradedCarriers);
+    const flags = scanRevisionsAndCarriers(partParsed);
+    if (flags.hasImages) state.unreadCarriers.add(entry + ' 图片未识别');
+    if (flags.hasDeletions || flags.hasMoveFrom) state.degradedCarriers.add(entry + ' 含删除或移出修订');
+    selectCurrentView(partParsed);
     const text = collectText(partParsed);
     if (!text.trim()) continue;
     state.blocks.push({
@@ -464,23 +497,22 @@ export async function parseDocxEvidence(
     });
   }
 
-  // 审查 D：修订/图像/域/脚注引用扫描。存在删除修订、图像或脚注引用即不能判 parsed
-  //（删除文本被排除出当前视图、图像未识别、脚注内容在独立部件），一律 partial + 具名缺口。
-  const revision = scanRevisionsAndCarriers(parsed);
-
   // 脚注/尾注：按正文实际引用的 ID 读取真实内容（复核 P0-4：孤儿脚注/ID 不匹配不产出可引用块）。
   const footnoteRefIds = extractNoteRefIds(parsed, 'footnoteReference');
   const endnoteRefIds = extractNoteRefIds(parsed, 'endnoteReference');
-  for (const entry of entries) {
+  for (const [entry, partXml] of parts) {
     const fnMatch = /^word\/(footnotes|endnotes)\.xml$/.exec(entry);
     if (!fnMatch) continue;
-    const partXml = await zip.file(entry)!.async('string');
     if (XMLValidator.validate(partXml) !== true) {
       state.unreadCarriers.add(`${fnMatch[1]}(非良构，解析失败)`);
       continue;
     }
     const fnParsed = xmlParser.parse(partXml) as OrderedNode[];
     scanContentCarriers(fnParsed, state.unreadCarriers, state.degradedCarriers);
+    const flags = scanRevisionsAndCarriers(fnParsed);
+    if (flags.hasImages) state.unreadCarriers.add(entry + ' 图片未识别');
+    if (flags.hasDeletions || flags.hasMoveFrom) state.degradedCarriers.add(entry + ' 含删除或移出修订');
+    selectCurrentView(fnParsed);
     const partKind = fnMatch[1];
     const expectedRefs = partKind === 'footnotes' ? footnoteRefIds : endnoteRefIds;
     // 顶层是 <w:footnotes>/<w:endnotes> 元素，footnote/endnote 节点嵌套其下，递归收集。
@@ -531,6 +563,8 @@ export async function parseDocxEvidence(
     }
   }
 
+  if (footnoteRefIds.size && !parts.has('word/footnotes.xml')) state.unreadCarriers.add('缺少脚注部件 ' + [...footnoteRefIds].join(','));
+  if (endnoteRefIds.size && !parts.has('word/endnotes.xml')) state.unreadCarriers.add('缺少尾注部件 ' + [...endnoteRefIds].join(','));
   const unreadList = [...state.unreadCarriers];
   const degradedList = [...state.degradedCarriers];
   if (revision.hasDeletions) degradedList.push('del/删除修订（历史视图，当前视图已排除删除文本）');

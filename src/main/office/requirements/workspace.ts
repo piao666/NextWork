@@ -20,12 +20,15 @@ import fs from 'fs';
 import path from 'path';
 
 import {
+  DOCX_EVIDENCE_VERSION,
+  EvidenceFormat,
   ExtractionStatus,
   REQUIREMENTS_SCHEMA_VERSION,
   REQUIREMENTS_WORKSPACE_DIR,
   RequirementsErrorClass,
   RequirementsTaskStage,
   RequirementsTaskStatus,
+  SourceReadStatus,
 } from '../../../shared/office/requirements/constants';
 import type {
   ConflictGroup,
@@ -40,6 +43,9 @@ import type {
   VerifyBinding,
   VersionRelation,
 } from '../../../shared/office/requirements/types';
+import { mergeRequirements, obsoleteTextConflicts } from './merge';
+import { MAX_SYNC_DOCX_BYTES, rebuildDocxEvidence } from './parseAdapter';
+import { resolveTaskStatus } from './report';
 import { validateProposedRequirement } from './validate';
 
 export interface TaskWorkspaceFiles {
@@ -189,6 +195,7 @@ export function createTask(cwd: string, idempotencyKey?: string): { task: Requir
   const task: RequirementsTask = {
     taskId,
     schemaVersion: REQUIREMENTS_SCHEMA_VERSION,
+    docxEvidenceVersion: DOCX_EVIDENCE_VERSION,
     status: RequirementsTaskStatus.Created,
     workspacePath: path.join(root, taskId),
     documents: [],
@@ -240,29 +247,119 @@ export function loadTask(cwd: string, taskId: string): TaskWorkspaceFiles | null
   return migrateAndRevalidate(files);
 }
 
+/** 来源路径边界：绝对路径；词法与真实路径（realpath）均不得位于任何任务工作区内。 */
+export function assertSourcePathAllowed(sourcePath: string): string {
+  if (!path.isAbsolute(sourcePath)) {
+    throw new Error(`来源路径必须是绝对路径: ${JSON.stringify(sourcePath)}`);
+  }
+  const resolved = path.resolve(sourcePath);
+  const assertNotInWorkspace = (p: string): void => {
+    if (p.split(path.sep).includes(REQUIREMENTS_WORKSPACE_DIR)) {
+      throw new Error(`来源路径不得位于任务工作区内（跨任务访问被拒绝）: ${sourcePath}`);
+    }
+  };
+  assertNotInWorkspace(resolved);
+  // 符号链接反例（审查问题 5）：工作区外的链接可能指向其他任务目录，须按真实路径校验
+  try {
+    assertNotInWorkspace(fs.realpathSync(resolved));
+  } catch (error) {
+    if (error instanceof Error && error.message.includes('任务工作区内')) throw error;
+    // 文件不存在等 IO 错误交给后续读取阶段登记
+  }
+  return resolved;
+}
+
+/** 只使用内容与原快照一致的原件。失败时移除旧块，要求重新提取。 */
+function rebuildDocxSources(files: TaskWorkspaceFiles): void {
+  for (const source of files.task.documents) {
+    if (source.format !== EvidenceFormat.Docx) continue;
+    const sourceId = source.id;
+    files.blocks = files.blocks.filter(b => b.sourceId !== sourceId);
+    files.coverage = files.coverage.filter(c => c.sourceId !== sourceId);
+    files.task.errors = files.task.errors.filter(e =>
+      e.stage !== RequirementsTaskStage.Extract || e.sourceId !== sourceId);
+    try {
+      const file = assertSourcePathAllowed(source.path);
+      const stat = fs.statSync(file);
+      if (!stat.isFile() || stat.size > MAX_SYNC_DOCX_BYTES) throw new Error('来源需重新提取');
+      const parsed = rebuildDocxEvidence(fs.readFileSync(file), source);
+      Object.assign(source, parsed.document);
+      files.blocks.push(...parsed.blocks.map(b => ({ ...b, sourceId })));
+      files.coverage.push({ ...parsed.coverage, sourceId });
+    } catch {
+      source.readStatus = SourceReadStatus.Failed;
+      source.readFailureReason = '无法按原件哈希重建 DOCX 证据，请重新提取';
+      files.coverage.push({ sourceId, blocksTotal: 0, unparsedRegions: [source.readFailureReason] });
+    }
+    if (source.readFailureReason) files.task.errors.push({
+      stage: RequirementsTaskStage.Extract, errorClass: RequirementsErrorClass.SourceUnreadable,
+      message: source.readFailureReason, retryable: true, sourceId,
+    });
+  }
+}
+
 /**
  * 迁移全量重验（审查问题 1）：schemaVersion 落后时，所有要求按**当前语义**重新校验
  * （v2 的 confirmed 未经方向/归属/依据关联校验，不可保留）；关系/冲突作废；旧报告删除。
  */
 function migrateAndRevalidate(files: TaskWorkspaceFiles): TaskWorkspaceFiles {
   const { task } = files;
-  if (task.schemaVersion >= REQUIREMENTS_SCHEMA_VERSION && fs.existsSync(path.join(task.workspacePath, 'current.json'))) {
+  if (task.schemaVersion > REQUIREMENTS_SCHEMA_VERSION || (task.docxEvidenceVersion ?? 0) > DOCX_EVIDENCE_VERSION) {
+    throw new Error('台账版本高于当前程序支持的版本，无法安全读取');
+  }
+  const revalidate = (requirement: Requirement) => {
+    const { sourceVerified: _sv, contentChecks: _cc, extractionStatus: _es, verification: _v,
+      supersedes: _s, supersededBy: _sb, conflictIds: _ci, ...proposed } = requirement;
+    return validateProposedRequirement(proposed, task.documents, files.blocks).requirement;
+  };
+  const rebuild = task.docxEvidenceVersion !== DOCX_EVIDENCE_VERSION || task.schemaVersion < REQUIREMENTS_SCHEMA_VERSION;
+  if (!rebuild && fs.existsSync(path.join(task.workspacePath, 'current.json'))) {
+    // v7 的证据与确认仍有效，只修正派生冲突。剩余冲突、待复核项不能随之转为已确认。
+    const obsolete = obsoleteTextConflicts(files.requirements, files.conflicts);
+    if (!obsolete.size) return files;
+    files.conflicts = files.conflicts.filter(c => !obsolete.has(c.id));
+    for (const r of files.requirements) {
+      if (!r.conflictIds?.some(id => obsolete.has(id))) continue;
+      r.conflictIds = r.conflictIds.filter(id => !obsolete.has(id));
+      if (r.conflictIds.length) continue;
+      r.conflictIds = undefined;
+      if (r.extractionStatus === ExtractionStatus.Conflicted) {
+        const checked = revalidate(r);
+        r.extractionStatus = checked.extractionStatus;
+        r.contentChecks = checked.contentChecks;
+        r.sourceVerified = checked.sourceVerified;
+      }
+    }
+    task.status = resolveTaskStatus(task.documents, files.requirements,
+      !!(task.errors.length || task.reviewUpdates?.length || files.pending.length));
+    task.ledgerVersion += 1;
+    // 回验输入未改，保留逐项结果与绑定，读取报告时重新核对绑定并计算交付门。
+    files.report = null;
+    saveTaskFiles(files);
     return files;
   }
   const fromVersion = task.schemaVersion;
+  if (rebuild) rebuildDocxSources(files);
+  task.docxEvidenceVersion = DOCX_EVIDENCE_VERSION;
+  task.ledgerVersion += 1;
+  task.lastCandidateRevision = Math.max(task.lastCandidateRevision ?? 0, ...files.pending.map(p => p.candidateRevision ?? 0));
+  task.reviewUpdates = task.reviewUpdates?.map(candidate => {
+    const { extractionStatus: _status, ...input } = candidate;
+    return { ...validateProposedRequirement(input, task.documents, files.blocks).requirement,
+      extractionStatus: ExtractionStatus.NeedsReview };
+  });
   const revalidated: Requirement[] = [];
   let downgraded = 0;
   for (const requirement of files.requirements) {
-    const { sourceVerified: _sv, contentChecks: _cc, extractionStatus: _es, verification: _v,
-      supersedes: _s, supersededBy: _sb, conflictIds: _ci, ...proposed } = requirement;
-    const result = validateProposedRequirement(proposed, task.documents, files.blocks);
+    const checked = revalidate(requirement);
     if (requirement.extractionStatus === ExtractionStatus.Confirmed
-      && result.requirement.extractionStatus !== ExtractionStatus.Confirmed) {
+      && checked.extractionStatus !== ExtractionStatus.Confirmed) {
       downgraded += 1;
     }
-    revalidated.push(result.requirement);
+    revalidated.push(checked);
   }
-  files.requirements = revalidated;
+  const merged = mergeRequirements(revalidated);
+  files.requirements = merged.requirements;
   task.schemaVersion = REQUIREMENTS_SCHEMA_VERSION;
   task.status = RequirementsTaskStatus.Partial;
   task.errors = [
@@ -270,7 +367,7 @@ function migrateAndRevalidate(files: TaskWorkspaceFiles): TaskWorkspaceFiles {
     {
       stage: RequirementsTaskStage.Validate,
       errorClass: RequirementsErrorClass.SchemaInvalid,
-      message: `台账版本过旧（v${fromVersion}→v${REQUIREMENTS_SCHEMA_VERSION}），全部要求已按当前语义重验，${downgraded} 条旧 confirmed 降级；旧关系/冲突作废，请重新提交依据`,
+      message: `台账版本过旧（v${fromVersion}→v${REQUIREMENTS_SCHEMA_VERSION}），全部要求已按当前语义重验，${downgraded} 条旧 confirmed 降级；旧关系作废，冲突已重算，请重新提交依据`,
       retryable: true,
     },
   ];
@@ -278,7 +375,8 @@ function migrateAndRevalidate(files: TaskWorkspaceFiles): TaskWorkspaceFiles {
   files.relations = [];
   files.pending = []; // 旧语义关系作废，待确认候选随之清空（decided 保留作历史）
   files.verification = [];
-  files.conflicts = [];
+  files.verifyBinding = undefined;
+  files.conflicts = merged.conflicts;
   saveTaskFiles(files);
   return files;
 }

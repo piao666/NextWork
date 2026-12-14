@@ -312,12 +312,13 @@ describe('version relation evidence (审查问题 1)', () => {
     expect(payload.report.task.errors.some(e => e.stage === 'merge')).toBe(true);
   });
 
-  test('internal trusted channel userConfirmed still works (future UI wiring)', async () => {
+  test('trusted confirmation without evidence cannot supersede', async () => {
     const { cwd, taskId } = await setupTwo();
     const { report } = submitRequirements(cwd, taskId, [], [
       { addendumRequirementId: 'REQ-NEW', supersedesRequirementId: 'REQ-OLD', basis: '用户当面确认', userConfirmed: true },
     ]);
-    expect(report.conflicts.some(c => c.resolution === ConflictResolution.ManuallyResolved)).toBe(true);
+    expect(report.conflicts.some(c => c.resolution === ConflictResolution.ManuallyResolved)).toBe(false);
+    expect(report.requirementStats.superseded).toBe(0);
   });
 
   test('self-supersede, cycles, missing ids rejected', async () => {

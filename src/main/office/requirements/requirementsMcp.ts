@@ -85,15 +85,18 @@ export const REQUIREMENTS_TOOL_DEFINITIONS: readonly OfficeToolDefinition[] = [
             'ProposedRequirement[]. Required per item: id, category, subject, operator, strength, origin, source{documentId,blockId,quote}.',
             'Valid category: format|content|qualification|scoring|procedure|submission|other.',
             'Valid operator: equals|not_equals|gte|lte|contains|exists|custom.',
+            'For exists, use a presence subject ending in .exists (e.g. section.exists) and a concrete object name from the quote as value. Use equals or bounds for quantities. Submit each required contains item under its own id.',
             'Valid strength: mandatory|recommended|optional|unknown. Valid origin: explicit_text|template_observation|domain_default|inferred.',
             'quote must be verbatim-retrievable in the referenced block text; inferred items are never auto-confirmed.',
+            'Keep identifiers as exact strings, preserve deadline precision and provide explicit units. Cite cells, not table summaries.',
+            'Review report.task.reviewUpdates before treating an update as applied.',
             'Do not fill sourceVerified/contentChecks/extractionStatus yourself; they are computed by deterministic validation.',
           ].join(' '),
           items: { type: 'object' },
         },
         versionRelations: {
           type: 'array',
-          description: 'Amendment relations: {addendumRequirementId, supersedesRequirementId, basis, evidence{documentId,blockId,quote}}. Evidence is a candidate only; userConfirmed is NOT accepted via this tool surface. Both items remain open pending trusted confirmation.',
+          description: 'Amendment relations: {addendumRequirementId, supersedesRequirementId, basis, evidence{documentId,blockId,quote}}. Evidence must identify the addendum source block and contain its quoted clause. Supply fresh evidence when the clause changes. Evidence is a candidate only; userConfirmed is NOT accepted via this tool surface. Both items remain open pending trusted confirmation.',
           items: { type: 'object' },
         },
       },
@@ -153,7 +156,7 @@ export async function handleRequirementsToolRequest(request: EditorToolRequest):
         // 审查问题 1：userConfirmed 不接受模型自填——工具面强制剥离。
         // 依据可定位的关系进入待确认队列，由用户在产品界面确认卡片上决定（confirmations 受信通道）。
         const rawRelations = (args.versionRelations ?? []) as VersionRelation[];
-        const relations = rawRelations.map(({ userConfirmed: _dropped, ...rest }) => rest);
+        const relations = rawRelations.map(({ userConfirmed: _dropped, confirmedFingerprint: _fingerprint, ...rest }) => rest);
         const cwd = String(args.cwd ?? '');
         const taskId = String(args.taskId ?? '');
         const result = submitRequirements(

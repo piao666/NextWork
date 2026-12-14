@@ -59,7 +59,7 @@ const ALL_CONST_OBJECTS = {
 
 describe('requirements shared constants', () => {
   test('schema version and workspace dir are stable', () => {
-    expect(REQUIREMENTS_SCHEMA_VERSION).toBe(5);
+    expect(REQUIREMENTS_SCHEMA_VERSION).toBe(7);
     expect(REQUIREMENTS_WORKSPACE_DIR).toBe('.office-requirements');
   });
 

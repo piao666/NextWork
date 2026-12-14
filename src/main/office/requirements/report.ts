@@ -120,6 +120,17 @@ export function buildReport(
   // 缺口统一汇总：来源覆盖缺口 + 未确认要求 + 未解决冲突 + 回验缺口
   const reasons: string[] = [];
   const gaps: string[] = [];
+  for (const update of task.reviewUpdates ?? []) {
+    const reason = '要求 ' + update.id + ' 有待复核修改，保留上次有效值';
+    needsReview.push({ requirementId: update.id, reason });
+    gaps.push(reason);
+  }
+  for (const error of task.errors) {
+    if (error.stage === RequirementsTaskStage.Validate || error.stage === RequirementsTaskStage.Merge) {
+      gaps.push(error.message);
+    }
+  }
+  if (!requirements.length) gaps.push('尚无已核验的要求清单');
   if (stale && mandatoryConfirmed > 0) {
     reasons.push('回验结果已失效（产物/要求/模板/规则变化），须重新回验后方可交付');
   }

@@ -1,7 +1,7 @@
 /**
  * 合并与冲突（P1 审查修复轮二）。
  * 规则（指导文档 §6.1 + 审查问题 1/3/4）：
- *  - supersede 仅在**可定位且已核验的依据**或**可信内部通道的用户确认**时成立；
+ *  - supersede 仅在**可定位且已核验的依据**和**可信内部通道的用户确认**时成立；
  *    MCP 工具面不接受模型自填 userConfirmed（入口层剥离）；
  *  - 空白引文不构成依据；依据不得来自被替代要求自身的来源块（自证不成立）；
  *  - 自我覆盖、关系循环、不存在 ID、缺依据 → 拒绝关系，双方保留开放冲突；
@@ -15,6 +15,7 @@ import {
   ContentCheckStatus,
   ExtractionStatus,
   RequirementOperator,
+  SourceBlockType,
 } from '../../../shared/office/requirements/constants';
 import type {
   ConflictGroup,
@@ -24,6 +25,7 @@ import type {
   SourceDocument,
   VersionRelation,
 } from '../../../shared/office/requirements/types';
+import { comparableValue, isIdentifier, numericValue } from './normalizeValue';
 
 export type { VersionRelation };
 
@@ -45,37 +47,60 @@ function conflictKey(requirement: Requirement): string {
   return `${requirement.subject}::${requirement.scope ?? '*'}`;
 }
 
+/** 只放行可以从文本证明兼容的组合。数量、单位及无法判定的组合保留原有规则。 */
+function compatibleTextContainment(a: Requirement, b: Requirement): boolean {
+  const { Contains, Equals, NotEquals } = RequirementOperator;
+  if (a.operator !== Contains && b.operator !== Contains) return false;
+  const required = a.operator === Contains ? a : b;
+  const other = a.operator === Contains ? b : a;
+  if (other.operator !== Equals && other.operator !== NotEquals) return false;
+  if (typeof required.value !== 'string' || typeof other.value !== 'string' || required.unit || other.unit) return false;
+  const identifier = isIdentifier(required.subject);
+  if (!identifier && (numericValue(required.value) !== null || numericValue(other.value) !== null)) return false;
+  const needle = normalizeForSearch(required.value);
+  const text = normalizeForSearch(other.value);
+  if (!needle || !text) return false;
+  if (other.operator === NotEquals) return text !== needle;
+  return identifier ? text === needle : text.includes(needle);
+}
+
+/** 旧快照中由混合操作符误报的开放冲突。已确认的覆盖关系不参与修正。 */
+export function obsoleteTextConflicts(requirements: Requirement[], conflicts: ConflictGroup[]): Set<string> {
+  const obsolete = new Set<string>();
+  if (!conflicts.length) return obsolete;
+  const byId = new Map(requirements.map(r => [r.id, r]));
+  for (const group of conflicts) {
+    if (group.resolution !== ConflictResolution.Open || group.requirementIds.length !== 2) continue;
+    const [a, b] = group.requirementIds.map(id => byId.get(id));
+    if (a && b && compatibleTextContainment(a, b)) obsolete.add(group.id);
+  }
+  return obsolete;
+}
+
 function incompatible(a: Requirement, b: Requirement): boolean {
-  // 复核 P1：存在型 subject（section.exists 等）是集合累加，不同章节名互不冲突
-  if (a.subject === b.subject && /\.exists$|^section\./.test(a.subject)) {
-    return false;
+  const { Contains, Exists, GreaterOrEqual, LessOrEqual, Equals, NotEquals } = RequirementOperator;
+  // 同一范围可同时要求多个内容，也可以排除多个不同值。
+  if (a.operator === b.operator && (a.operator === Exists || a.operator === Contains || a.operator === NotEquals)) return false;
+  if (compatibleTextContainment(a, b)) return false;
+  if (a.subject === 'section.exists' && a.operator !== NotEquals && b.operator !== NotEquals
+    && ![a.operator, b.operator].some(op => op === GreaterOrEqual || op === LessOrEqual)) return false;
+
+  const x = comparableValue(a);
+  const y = comparableValue(b);
+  const isBound = (op: RequirementOperator) => op === GreaterOrEqual || op === LessOrEqual;
+  if (x && y && x.dimension !== y.dimension) return true;
+  if (isBound(a.operator) || isBound(b.operator)) {
+    if (!x || !y || ![a.operator, b.operator].every(op => isBound(op) || op === Equals)) return true;
+    const lower = (op: RequirementOperator, v: number) => op === LessOrEqual ? -Infinity : v;
+    const upper = (op: RequirementOperator, v: number) => op === GreaterOrEqual ? Infinity : v;
+    return Math.max(lower(a.operator, x.value), lower(b.operator, y.value))
+      > Math.min(upper(a.operator, x.value), upper(b.operator, y.value)) + 1e-9;
   }
-  // 复核 P1：存在型（exists）是集合累加，不同值互不冲突（项目概况 vs 服务方案）
-  if (a.operator === RequirementOperator.Exists && b.operator === RequirementOperator.Exists) {
-    return false;
-  }
-  if (a.operator !== b.operator) {
-    // 数值上下界求交：gte 与 lte 可共存（≥10 且 ≤20 兼容）；gte 与 gte 取严不冲突；
-    // 但不同对象/方向不明确时才判冲突——这里 gte vs lte 是兼容区间，不是互斥。
-    const bounds: Set<string> = new Set([RequirementOperator.GreaterOrEqual, RequirementOperator.LessOrEqual]);
-    if (bounds.has(a.operator) && bounds.has(b.operator) && a.operator !== b.operator) {
-      // 上下界：除非上界 < 下界（空区间）才冲突，否则兼容
-      const lo = a.operator === RequirementOperator.GreaterOrEqual ? a.value : b.value;
-      const hi = a.operator === RequirementOperator.LessOrEqual ? a.value : b.value;
-      if (typeof lo === 'number' && typeof hi === 'number' && lo > hi) {
-        return true; // 空区间：≥30 且 ≤20
-      }
-      return false;
-    }
-    return true;
-  }
-  if (a.operator === RequirementOperator.Equals || a.operator === RequirementOperator.NotEquals) {
-    return String(a.value) !== String(b.value) || (a.unit ?? '') !== (b.unit ?? '');
-  }
-  if (a.operator === RequirementOperator.GreaterOrEqual || a.operator === RequirementOperator.LessOrEqual) {
-    return false; // 同向阈值可并存取严，不算必然冲突
-  }
-  return String(a.value ?? '') !== String(b.value ?? '');
+  const excludesExactValue = (a.operator === NotEquals && b.operator === Equals)
+    || (b.operator === NotEquals && a.operator === Equals);
+  // 等值和排除共用同一比较口径。编号等非数值对象保留原文及前导零。
+  const sameValue = x && y ? Math.abs(x.value - y.value) <= 1e-9 : a.value === b.value && a.unit === b.unit;
+  return excludesExactValue ? sameValue : a.operator !== b.operator || !sameValue;
 }
 
 /** 最长公共子串长度（动态规划，引文短小可接受 O(n*m)）。 */
@@ -108,15 +133,16 @@ const LINKAGE_MIN_COMMON = 5;
  *     存在 ≥5 字符连续共同片段仅作候选筛选，不能证明覆盖关系。
  * 无关段落即使可检索也不构成覆盖依据。
  */
-function verifyEvidence(
+export function verifyEvidence(
   evidence: RequirementSourceRef,
   context: MergeContext,
   superseded: Requirement,
+  next: Requirement,
 ): string | null {
-  if (!evidence.quote?.trim()) return '依据引文为空';
+  if (typeof evidence.quote !== 'string' || !evidence.quote.trim()) return '依据引文为空';
   if (!context.documents.some(d => d.id === evidence.documentId)) return '依据来源文件不存在';
   const block = context.blocks.find(b => b.sourceId === evidence.documentId && b.blockId === evidence.blockId);
-  if (!block) return '依据来源块不存在';
+  if (!block || block.type === SourceBlockType.Table || block.needsReview) return '依据来源块不存在或不可引用';
   if (!normalizeForSearch(block.text).includes(normalizeForSearch(evidence.quote))) {
     return '依据引文无法在来源块中核验';
   }
@@ -129,6 +155,12 @@ function verifyEvidence(
   );
   if (common < LINKAGE_MIN_COMMON) {
     return `依据可定位但未确认指向被替代条款（共同标识 ${common} 字符 < ${LINKAGE_MIN_COMMON}）；保留冲突待复核`;
+  }
+  if (!next.sourceVerified || !superseded.sourceVerified || next.scope !== superseded.scope
+    || next.subject !== superseded.subject || next.source.documentId !== evidence.documentId
+    || next.source.blockId !== evidence.blockId || next.source.page !== evidence.page
+    || !normalizeForSearch(evidence.quote).includes(normalizeForSearch(next.source.quote))) {
+    return '依据未覆盖同一范围内的新条款，请重新提交依据';
   }
   return null;
 }
@@ -156,6 +188,7 @@ export function confirmationFingerprint(
       id: r.id,
       subject: r.subject,
       category: r.category,
+      origin: r.origin,
       operator: r.operator,
       value: r.value,
       unit: r.unit ?? null,
@@ -263,54 +296,28 @@ export function mergeRequirements(
       rejectedRelations.push({ relation, reason: '关系指向不存在的要求 ID' });
       return;
     }
-    if (!relation.basis?.trim()) {
+    if (typeof relation.basis !== 'string' || !relation.basis.trim()) {
       rejectedRelations.push({ relation, reason: '缺修改依据说明（basis）' });
       return;
     }
-    if (relation.evidence) {
-      const evidenceError = verifyEvidence(relation.evidence, context, prev);
-      if (evidenceError) {
-        rejectedRelations.push({ relation, reason: evidenceError });
-        return;
-      }
-      // 文本重合只能提示候选；引文存在不能证明修改对象与范围。
-      // 依据已核验但无可信确认 → 进入待用户确认队列（产品侧确认卡片），不自动覆盖。
-      if (relation.userConfirmed !== true) {
-        pendingConfirmations.push({
-          relation,
-          supersededQuote: prev.source.quote,
-          addendumQuote: next.source.quote,
-          fingerprint: confirmationFingerprint(relation, prev, next, context),
-        });
-        return;
-      }
-    } else if (relation.userConfirmed !== true) {
-      rejectedRelations.push({ relation, reason: '无可定位依据且无可信用户确认；双方保留待确认' });
+    const fingerprint = confirmationFingerprint(relation, prev, next, context);
+    const expired = relation.userConfirmed === true && relation.confirmedFingerprint !== fingerprint;
+    const issue = relation.evidence
+      ? verifyEvidence(relation.evidence, context, prev, next) : '缺少可定位的补遗依据';
+    if (issue && !expired) {
+      rejectedRelations.push({ relation, reason: issue });
       return;
     }
-    // 复核 B-1：已确认关系必须有确认指纹；无指纹（旧版遗留）不得沿用旧覆盖，转回待确认。
-    // 有指纹但当前条款变化 → 旧确认失效，同样转回待确认（不补签老指纹）。
-    if (relation.userConfirmed === true) {
-      const currentFingerprint = confirmationFingerprint(relation, prev, next, context);
-      if (relation.confirmedFingerprint === undefined || currentFingerprint !== relation.confirmedFingerprint) {
-        // 复核 B-2：旧依据（evidence 引文）若不再支持新条款（addendum 引文已变），不得携带旧依据
-        // 生成可确认候选；应要求补证。这里把 evidence 置空，卡片只能显示「缺依据待补证」。
-        const evidenceStillSupports = relation.evidence
-          ? normalizeForSearch(relation.evidence.quote) === normalizeForSearch(next.source.quote)
-          : false;
-        pendingConfirmations.push({
-          relation: {
-            ...relation,
-            userConfirmed: undefined,
-            confirmedFingerprint: undefined,
-            evidence: evidenceStillSupports ? relation.evidence : undefined,
-          },
-          supersededQuote: prev.source.quote,
-          addendumQuote: next.source.quote,
-          fingerprint: currentFingerprint,
-        });
-        return;
-      }
+    if (expired || relation.userConfirmed !== true) {
+      const candidate: VersionRelation = {
+        ...relation, userConfirmed: undefined, confirmedFingerprint: undefined,
+        evidence: issue ? undefined : relation.evidence,
+      };
+      pendingConfirmations.push({
+        relation: candidate, supersededQuote: prev.source.quote, addendumQuote: next.source.quote,
+        fingerprint: confirmationFingerprint(candidate, prev, next, context),
+      });
+      return;
     }
     candidates.push({ relation, index });
   });

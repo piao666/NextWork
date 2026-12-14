@@ -191,6 +191,11 @@ export interface TaskError {
 export interface RequirementsTask {
   taskId: string;
   schemaVersion: number;
+  docxEvidenceVersion?: number;
+  /** 未解决修改单独保存，不能覆盖最后一次已核验的值。 */
+  reviewUpdates?: Requirement[];
+  /** 单调递增，候选出队或重建后仍保留。 */
+  lastCandidateRevision?: number;
   status: RequirementsTaskStatus;
   /** 任务工作区绝对路径（cwd/.office-requirements/<taskId>） */
   workspacePath: string;
@@ -323,6 +328,9 @@ export interface RelationDecisionRecord {
   relationKey: string;
   decision: ConfirmationDecision;
   decidedAt: number;
+  candidateRevision?: number;
+  fingerprint?: string;
+  evidenceFingerprint?: string;
 }
 
 /** 模型/规则提出的要求（validate 阶段输入）：校验状态字段由确定性校验填写，模型不得自填。 */

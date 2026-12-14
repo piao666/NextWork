@@ -7,13 +7,16 @@
  */
 
 /** 台账 schema 版本。结构或校验语义变更必须递增，消费端按版本兼容。
+ * v7：存在性要求须有明确对象，重算包含项与排除项冲突。
+ * v6：文档现行视图重建、三态更新、决定绑定证据版本。
  * v5（批次 A 复核整改）：义务极性/字号完整词/编号逐字/时间精度/来源权威(unknown 不确认)/
  *   拒绝项隔离/完成态/候选指纹/修订视图——旧 v4 的 confirmed 与确认决定需重验。
  * v4：confirmations 候选指纹引入前的最后一次；
  * v3（审查修复轮二）：关系持久化重算、方向/归属校验、可信确认通道；
  * v2：sourceVerified/contentChecks 拆分、提交契约、依据核验；
  * v1 旧台账的 confirmed 不可信，加载时强制降级重验。 */
-export const REQUIREMENTS_SCHEMA_VERSION = 5;
+export const REQUIREMENTS_SCHEMA_VERSION = 7;
+export const DOCX_EVIDENCE_VERSION = 2;
 
 /** 任务工作区目录名（位于会话 cwd 下，按任务隔离；禁止写回共享签名基线）。 */
 export const REQUIREMENTS_WORKSPACE_DIR = '.office-requirements';

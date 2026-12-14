@@ -7,7 +7,7 @@ import os from 'os';
 import path from 'path';
 import { afterEach, describe, expect, test } from 'vitest';
 
-import { ExtractionStatus, RequirementsTaskStatus, SourceDocumentRole } from '../../../shared/office/requirements/constants';
+import { ExtractionStatus, REQUIREMENTS_SCHEMA_VERSION, RequirementsTaskStatus, SourceDocumentRole } from '../../../shared/office/requirements/constants';
 import { getTaskReport, startTask, submitRequirements } from './taskEntry';
 
 const tempDirs: string[] = [];
@@ -53,8 +53,8 @@ describe('stale ledger migration', () => {
     // 旧报告作废，连续两次读取一致
     expect(fs.existsSync(path.join(dir, 'report.json'))).toBe(false);
     const secondRead = getTaskReport(cwd, started.task.taskId)!;
-    expect(secondRead.task.schemaVersion).toBe(5);
-    expect(report.task.schemaVersion).toBe(5);
+    expect(secondRead.task.schemaVersion).toBe(REQUIREMENTS_SCHEMA_VERSION);
+    expect(report.task.schemaVersion).toBe(REQUIREMENTS_SCHEMA_VERSION);
     expect(report.task.status).toBe(RequirementsTaskStatus.Partial);
     expect(report.requirementStats.byStatus[ExtractionStatus.Confirmed]).toBe(1);
     expect(report.task.errors.some(e => e.retryable && e.message.includes('台账版本过旧'))).toBe(true);

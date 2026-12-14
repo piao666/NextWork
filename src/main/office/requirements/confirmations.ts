@@ -18,9 +18,9 @@ import type {
   RequirementsTaskReport,
   VersionRelation,
 } from '../../../shared/office/requirements/types';
-import { confirmationFingerprint } from './merge';
+import { confirmationFingerprint, verifyEvidence } from './merge';
 import { submitWithFiles } from './taskEntry';
-import { loadTask, saveTaskFiles, workspaceRoot } from './workspace';
+import { loadTask, workspaceRoot } from './workspace';
 
 export function relationKeyOf(relation: VersionRelation): string {
   return `${relation.addendumRequirementId}→${relation.supersedesRequirementId}`;
@@ -81,7 +81,11 @@ export function resolveConfirmation(
   if (!files) throw new Error(`task not found: ${taskId}`);
   const entry = files.pending.find(p => p.relationKey === relationKey);
   if (!entry) {
-    const prior = files.decided.find(d => d.relationKey === relationKey);
+    const prior = [...files.decided].reverse().find(d => d.relationKey === relationKey && d.fingerprint);
+    if (prior && ((candidateRevision !== undefined && candidateRevision !== prior.candidateRevision)
+      || (fingerprint !== undefined && fingerprint !== prior.fingerprint))) {
+      throw new Error('条款已更新，请重新核对');
+    }
     if (prior && prior.decision === decision) {
       return { decision, relationKey, report: files.report, idempotent: true };
     }
@@ -96,7 +100,7 @@ export function resolveConfirmation(
   if (candidateRevision === undefined || fingerprint === undefined) {
     throw new Error('条款已更新，请重新核对（旧客户端缺少候选版本信息）');
   }
-  if (entry.candidateRevision !== undefined && entry.candidateRevision !== candidateRevision) {
+  if (entry.candidateRevision !== candidateRevision) {
     throw new Error('条款已更新，请重新核对（候选版本不匹配）');
   }
   const byId = new Map(files.requirements.map(r => [r.id, r]));
@@ -109,16 +113,28 @@ export function resolveConfirmation(
     documents: files.task.documents,
     blocks: files.blocks,
   });
-  if (fingerprint !== freshFingerprint) {
+  if (entry.fingerprint !== fingerprint || fingerprint !== freshFingerprint) {
     throw new Error('条款已更新，请重新核对（内容指纹不匹配）');
   }
 
+  const context = { documents: files.task.documents, blocks: files.blocks };
+  if (decision === ConfirmationDecision.Confirm) {
+    if (!entry.relation.evidence) throw new Error('缺少匹配的新依据，请补证后再确认');
+    const issue = verifyEvidence(entry.relation.evidence, context, prev, next);
+    if (issue) throw new Error(issue);
+    if (files.task.reviewUpdates?.some(r => r.id === prev.id || r.id === next.id)) {
+      throw new Error('条款有未解决的修改，请先复核');
+    }
+  }
   files.pending = files.pending.filter(p => p.relationKey !== relationKey);
-  files.decided = [...files.decided, { relationKey, decision, decidedAt: Date.now() }];
+  files.decided.push({
+    relationKey, decision, decidedAt: Date.now(), candidateRevision, fingerprint,
+    evidenceFingerprint: confirmationFingerprint({ ...entry.relation, basis: '' }, prev, next, context),
+  });
 
   if (decision === ConfirmationDecision.Reject) {
-    saveTaskFiles(files); // 队列+决定单 commit；台账不变
-    return { decision, relationKey, report: files.report };
+    const result = submitWithFiles(files, []);
+    return { decision, relationKey, report: result.report };
   }
   // 可信置位：唯一允许 userConfirmed=true 的路径（来源是渲染层用户点击，非模型）；
   // 关系生效与队列出队在同一次 submitWithFiles commit 内。

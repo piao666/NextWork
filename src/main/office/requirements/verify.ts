@@ -17,6 +17,7 @@ import fs from 'fs';
 import path from 'path';
 
 import {
+  RequirementOperator,
   REQUIREMENTS_SCHEMA_VERSION,
   RequirementStrength,
   VerificationMethod,
@@ -29,28 +30,14 @@ import type {
   VerificationResult,
   VerifyBinding,
 } from '../../../shared/office/requirements/types';
+import { CN_FONT_SIZE_PT, lengthToMm, numericValue, TWIPS_PER_MM } from './normalizeValue';
 import { type EvidenceParseResult,parseDocxEvidence } from './parseAdapter';
 import { buildReport, TOOL_LIMITATIONS } from './report';
 import { withTaskLock } from './taskLock';
-import { CN_FONT_SIZE_PT } from './validate';
 import { loadTask, saveTaskFiles, workspaceRoot } from './workspace';
 
-export const VERIFIER_VERSION = 'p2-first-batch-3'; // 复核 P0-1：字段位置校验 + 边距单位归一 + 空标题拦截
-const TWIPS_PER_MM = 56.6929;
+export const VERIFIER_VERSION = 'p2-first-batch-5'; // section.exists 支持按明确标题回验 exists
 const MARGIN_TOLERANCE_MM = 0.5;
-
-/** 长度单位归一（复核 P0-1）：厘米/毫米/米/英寸/磅/twips → mm；未知单位返回 null。 */
-function lengthToMm(value: number, unit?: string): number | null {
-  const u = (unit ?? 'mm').trim().toLowerCase();
-  const table: Record<string, number> = {
-    mm: 1, 毫米: 1, cm: 10, 厘米: 10, m: 1000, 米: 1000,
-    inch: 25.4, in: 25.4, 英寸: 25.4, pt: 0.352778, 磅: 0.352778,
-    twips: 1 / TWIPS_PER_MM,
-  };
-  const factor = table[u];
-  if (factor === undefined) return null;
-  return value * factor;
-}
 
 function sha(buffer: Buffer): string {
   return createHash('sha256').update(buffer).digest('hex');
@@ -91,7 +78,7 @@ function baseResult(requirement: Requirement, method: VerificationMethod, artifa
 
 /** 检查器支持的操作符；不支持→uncheckable（审查修复 5：不得按 equals 误比 gte/lte）。 */
 const SUPPORTED_OPERATORS: Record<string, readonly string[]> = {
-  'section.exists': ['equals', 'contains'],
+  'section.exists': [RequirementOperator.Equals, RequirementOperator.Contains, RequirementOperator.Exists],
   'body.font_size': ['equals'],
   'page.margins': ['equals', 'gte', 'lte'],
   field: ['equals', 'contains'],
@@ -143,8 +130,13 @@ function checkRequirement(
 
   if (subject === 'section.exists') {
     result.method = VerificationMethod.SectionStructure;
+    if (typeof value !== 'string' || !value.trim()) {
+      result.status = VerificationStatus.Uncheckable;
+      result.limitation = '缺少章节名';
+      return result;
+    }
     const headings = parsed.blocks.filter(b => b.type === 'heading');
-    const hit = headings.find(b => typeof value === 'string' && b.text.trim().includes(value));
+    const hit = headings.find(b => b.text.trim().includes(value.trim()));
     result.measuredValue = hit?.text.trim() ?? null;
     if (hit) result.artifactAnchor = { kind: 'docx', bodyIndex: hit.anchor.kind === 'docx' ? hit.anchor.bodyIndex : -1, artifactPath };
     result.status = hit ? VerificationStatus.Passed : VerificationStatus.Failed;
@@ -153,7 +145,7 @@ function checkRequirement(
 
   if (subject === 'body.font_size') {
     result.method = VerificationMethod.DocxStyleCheck;
-    const target = typeof value === 'number' ? value : typeof value === 'string' ? CN_FONT_SIZE_PT[value] : undefined;
+    const target = numericValue(value) ?? (typeof value === 'string' ? CN_FONT_SIZE_PT[value] : undefined);
     if (target === undefined) {
       result.status = VerificationStatus.Uncheckable;
       result.limitation = '目标字号无法归一（非 pt 数值/中文字号名）';
@@ -207,13 +199,14 @@ function checkRequirement(
       result.limitation = '多节（含段落 pPr 内前节）、缺 pgMar 或目标侧属性缺失/非法，无法确认，不判通过';
       return result;
     }
-    if (typeof value !== 'number') {
+    const target = numericValue(value);
+    if (target === null) {
       result.status = VerificationStatus.Uncheckable;
       result.limitation = '页边距目标须为数值';
       return result;
     }
     // 复核 P0-1：目标按 unit 归一 mm（2 厘米 → 20mm）；未知单位降级 uncheckable
-    const targetMm = lengthToMm(value, requirement.unit);
+    const targetMm = lengthToMm(target, requirement.unit);
     if (targetMm === null) {
       result.status = VerificationStatus.Uncheckable;
       result.limitation = `页边距目标单位 ${requirement.unit ?? '(无)'} 无法归一，不判通过/失败`;
