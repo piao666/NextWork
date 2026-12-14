@@ -8,6 +8,8 @@
  *  - **派生状态全量重算**：调用方传入剥离派生字段的要求集合 + 全部有效关系，
  *    supersedes/supersededBy/conflictIds/conflicted 每次从零计算（审查问题 4）。
  */
+import { createHash } from 'crypto';
+
 import {
   ConflictResolution,
   ContentCheckStatus,
@@ -44,7 +46,29 @@ function conflictKey(requirement: Requirement): string {
 }
 
 function incompatible(a: Requirement, b: Requirement): boolean {
-  if (a.operator !== b.operator) return true;
+  // 复核 P1：存在型 subject（section.exists 等）是集合累加，不同章节名互不冲突
+  if (a.subject === b.subject && /\.exists$|^section\./.test(a.subject)) {
+    return false;
+  }
+  // 复核 P1：存在型（exists）是集合累加，不同值互不冲突（项目概况 vs 服务方案）
+  if (a.operator === RequirementOperator.Exists && b.operator === RequirementOperator.Exists) {
+    return false;
+  }
+  if (a.operator !== b.operator) {
+    // 数值上下界求交：gte 与 lte 可共存（≥10 且 ≤20 兼容）；gte 与 gte 取严不冲突；
+    // 但不同对象/方向不明确时才判冲突——这里 gte vs lte 是兼容区间，不是互斥。
+    const bounds: Set<string> = new Set([RequirementOperator.GreaterOrEqual, RequirementOperator.LessOrEqual]);
+    if (bounds.has(a.operator) && bounds.has(b.operator) && a.operator !== b.operator) {
+      // 上下界：除非上界 < 下界（空区间）才冲突，否则兼容
+      const lo = a.operator === RequirementOperator.GreaterOrEqual ? a.value : b.value;
+      const hi = a.operator === RequirementOperator.LessOrEqual ? a.value : b.value;
+      if (typeof lo === 'number' && typeof hi === 'number' && lo > hi) {
+        return true; // 空区间：≥30 且 ≤20
+      }
+      return false;
+    }
+    return true;
+  }
   if (a.operator === RequirementOperator.Equals || a.operator === RequirementOperator.NotEquals) {
     return String(a.value) !== String(b.value) || (a.unit ?? '') !== (b.unit ?? '');
   }
@@ -109,6 +133,66 @@ function verifyEvidence(
   return null;
 }
 
+/**
+ * 候选内容指纹（审查 A）：双方条款+来源+依据的确定性 SHA-256。
+ * 固定字段序序列化，不依赖对象插入顺序；任何决定性字段变化即改变指纹。
+ * 覆盖：任务、双方条款 ID、主体/动作/条件/例外/标段、subject/operator/规范化值/单位、
+ * 强制性、来源角色、文件哈希、块位置及引文、补遗依据和适用范围。
+ */
+export function confirmationFingerprint(
+  relation: VersionRelation,
+  superseded: Requirement,
+  addendum: Requirement,
+  context: MergeContext,
+): string {
+  const docOf = (sourceId: string | undefined): SourceDocument | undefined =>
+    context.documents.find(d => d.id === sourceId);
+  const blockOf = (sourceId: string | undefined, blockId: string | undefined): SourceBlock | undefined =>
+    context.blocks.find(b => b.sourceId === sourceId && b.blockId === blockId);
+  const summarize = (r: Requirement): unknown => {
+    const doc = docOf(r.source.documentId);
+    const block = blockOf(r.source.documentId, r.source.blockId);
+    return {
+      id: r.id,
+      subject: r.subject,
+      category: r.category,
+      operator: r.operator,
+      value: r.value,
+      unit: r.unit ?? null,
+      strength: r.strength,
+      scope: r.scope ?? null,
+      description: r.description ?? null,
+      sourceDocumentId: r.source.documentId,
+      sourceBlockId: r.source.blockId,
+      sourceQuote: r.source.quote,
+      sourcePage: r.source.page ?? null,
+      sourceSection: r.source.section ?? null,
+      sourceRole: doc?.role ?? null,
+      sourceContentHash: doc?.contentHash ?? null,
+      sourceBlockAnchor: block?.anchor ?? null,
+    };
+  };
+  const payload = {
+    relationKey: `${relation.addendumRequirementId}→${relation.supersedesRequirementId}`,
+    basis: relation.basis,
+    evidence: relation.evidence
+      ? {
+        documentId: relation.evidence.documentId,
+        blockId: relation.evidence.blockId,
+        quote: relation.evidence.quote,
+        page: relation.evidence.page ?? null,
+        section: relation.evidence.section ?? null,
+        evidenceDocHash: docOf(relation.evidence.documentId)?.contentHash ?? null,
+      }
+      : null,
+    superseded: summarize(superseded),
+    addendum: summarize(addendum),
+  };
+  // JSON.stringify 对同构对象的键序一致（字段按对象字面量书写顺序），
+  // 再对字符串哈希，避免任何后续序列化顺序差异。
+  return createHash('sha256').update(JSON.stringify(payload)).digest('hex');
+}
+
 /** 检测 supersedes 图中的循环，返回参与循环的关系下标。 */
 function findCycleRelations(accepted: Array<{ relation: VersionRelation; index: number }>): Set<number> {
   const edges = new Map<string, string>();
@@ -132,6 +216,8 @@ export interface PendingConfirmation {
   relation: VersionRelation;
   supersededQuote: string;
   addendumQuote: string;
+  /** 候选内容指纹（审查 A）：双方条款+来源+依据的确定性哈希 */
+  fingerprint: string;
 }
 
 export interface MergeResult {
@@ -190,12 +276,41 @@ export function mergeRequirements(
       // 文本重合只能提示候选；引文存在不能证明修改对象与范围。
       // 依据已核验但无可信确认 → 进入待用户确认队列（产品侧确认卡片），不自动覆盖。
       if (relation.userConfirmed !== true) {
-        pendingConfirmations.push({ relation, supersededQuote: prev.source.quote, addendumQuote: next.source.quote });
+        pendingConfirmations.push({
+          relation,
+          supersededQuote: prev.source.quote,
+          addendumQuote: next.source.quote,
+          fingerprint: confirmationFingerprint(relation, prev, next, context),
+        });
         return;
       }
     } else if (relation.userConfirmed !== true) {
       rejectedRelations.push({ relation, reason: '无可定位依据且无可信用户确认；双方保留待确认' });
       return;
+    }
+    // 复核 B-1：已确认关系必须有确认指纹；无指纹（旧版遗留）不得沿用旧覆盖，转回待确认。
+    // 有指纹但当前条款变化 → 旧确认失效，同样转回待确认（不补签老指纹）。
+    if (relation.userConfirmed === true) {
+      const currentFingerprint = confirmationFingerprint(relation, prev, next, context);
+      if (relation.confirmedFingerprint === undefined || currentFingerprint !== relation.confirmedFingerprint) {
+        // 复核 B-2：旧依据（evidence 引文）若不再支持新条款（addendum 引文已变），不得携带旧依据
+        // 生成可确认候选；应要求补证。这里把 evidence 置空，卡片只能显示「缺依据待补证」。
+        const evidenceStillSupports = relation.evidence
+          ? normalizeForSearch(relation.evidence.quote) === normalizeForSearch(next.source.quote)
+          : false;
+        pendingConfirmations.push({
+          relation: {
+            ...relation,
+            userConfirmed: undefined,
+            confirmedFingerprint: undefined,
+            evidence: evidenceStillSupports ? relation.evidence : undefined,
+          },
+          supersededQuote: prev.source.quote,
+          addendumQuote: next.source.quote,
+          fingerprint: currentFingerprint,
+        });
+        return;
+      }
     }
     candidates.push({ relation, index });
   });

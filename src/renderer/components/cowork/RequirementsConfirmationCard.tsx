@@ -48,6 +48,8 @@ const RequirementsConfirmationCard: React.FC<RequirementsConfirmationCardProps> 
         taskId: entry.taskId,
         relationKey: entry.relationKey,
         decision,
+        candidateRevision: entry.candidateRevision,
+        fingerprint: entry.fingerprint,
       });
       await refresh();
     } catch (err) {

@@ -85,7 +85,7 @@ describe('closed loop and content confirmation', () => {
   test('wrong numeric value is NOT confirmed just because quote exists', async () => {
     const cwd = makeTempCwd();
     const docx = await writeSampleDocx(cwd);
-    const started = await startTask({ cwd, sources: [{ path: docx }] });
+    const started = await startTask({ cwd, sources: [{ path: docx, role: SourceDocumentRole.PrimaryRequirements }] });
     const { report, rejected } = submitRequirements(cwd, started.task.taskId, [
       proposed({ id: 'REQ-BAD', subject: 'bid_bond.amount', value: 200000, unit: '元', category: RequirementCategory.Content, source: bondSource }),
     ]);
@@ -96,7 +96,7 @@ describe('closed loop and content confirmation', () => {
   test('correct value 贰万元 ↔ 20000 元 passes; date consistency passes', async () => {
     const cwd = makeTempCwd();
     const docx = await writeSampleDocx(cwd);
-    const started = await startTask({ cwd, sources: [{ path: docx }] });
+    const started = await startTask({ cwd, sources: [{ path: docx, role: SourceDocumentRole.PrimaryRequirements }] });
     const { report, rejected } = submitRequirements(cwd, started.task.taskId, [
       proposed({ id: 'REQ-OK', subject: 'bid_bond.amount', value: 20000, unit: '元', category: RequirementCategory.Content, source: bondSource }),
       proposed({
@@ -113,7 +113,7 @@ describe('direction / attribution / unit context (审查问题 2)', () => {
   async function setup(): Promise<{ cwd: string; taskId: string }> {
     const cwd = makeTempCwd();
     const docx = await writeSampleDocx(cwd);
-    const started = await startTask({ cwd, sources: [{ path: docx }] });
+    const started = await startTask({ cwd, sources: [{ path: docx, role: SourceDocumentRole.PrimaryRequirements }] });
     return { cwd, taskId: started.task.taskId };
   }
   const responseSource = { documentId: 'src-1', blockId: 'b-3', quote: '系统响应时间不得超过5秒' };
@@ -180,7 +180,7 @@ describe('submission contract (审查问题 3/4)', () => {
   test('batched merge accumulates; single-item resubmit keeps others and relations', async () => {
     const cwd = makeTempCwd();
     const docx = await writeSampleDocx(cwd);
-    const started = await startTask({ cwd, sources: [{ path: docx }] });
+    const started = await startTask({ cwd, sources: [{ path: docx, role: SourceDocumentRole.PrimaryRequirements }] });
     submitRequirements(cwd, started.task.taskId, [
       proposed({ id: 'REQ-OLD', subject: 'bid_bond.amount', value: 20000, unit: '元', category: RequirementCategory.Content, source: bondSource }),
       proposed({ id: 'REQ-NEW', subject: 'bid_bond.amount', value: 30000, unit: '元', category: RequirementCategory.Content, source: { documentId: 'src-1', blockId: 'b-4', quote: '现将投标保证金修改为人民币叁万元整' } }),
@@ -201,7 +201,7 @@ describe('submission contract (审查问题 3/4)', () => {
   test('duplicate ids reject the WHOLE batch before any write', async () => {
     const cwd = makeTempCwd();
     const docx = await writeSampleDocx(cwd);
-    const started = await startTask({ cwd, sources: [{ path: docx }] });
+    const started = await startTask({ cwd, sources: [{ path: docx, role: SourceDocumentRole.PrimaryRequirements }] });
     submitRequirements(cwd, started.task.taskId, [proposed({ id: 'REQ-A' })]);
     const before = getTaskReport(cwd, started.task.taskId)!;
     const { report, rejected } = submitRequirements(cwd, started.task.taskId, [
@@ -215,7 +215,7 @@ describe('submission contract (审查问题 3/4)', () => {
   test('replace requires guards; replace drops stale relations cleanly', async () => {
     const cwd = makeTempCwd();
     const docx = await writeSampleDocx(cwd);
-    const started = await startTask({ cwd, sources: [{ path: docx }] });
+    const started = await startTask({ cwd, sources: [{ path: docx, role: SourceDocumentRole.PrimaryRequirements }] });
     submitRequirements(cwd, started.task.taskId, [
       proposed({ id: 'REQ-OLD', subject: 'bid_bond.amount', value: 20000, unit: '元', category: RequirementCategory.Content, source: bondSource }),
       proposed({ id: 'REQ-NEW', subject: 'bid_bond.amount', value: 30000, unit: '元', category: RequirementCategory.Content, source: { documentId: 'src-1', blockId: 'b-4', quote: '现将投标保证金修改为人民币叁万元整' } }),
@@ -229,7 +229,7 @@ describe('submission contract (审查问题 3/4)', () => {
   test('empty batch never clears the ledger', async () => {
     const cwd = makeTempCwd();
     const docx = await writeSampleDocx(cwd);
-    const started = await startTask({ cwd, sources: [{ path: docx }] });
+    const started = await startTask({ cwd, sources: [{ path: docx, role: SourceDocumentRole.PrimaryRequirements }] });
     submitRequirements(cwd, started.task.taskId, [proposed({ id: 'REQ-A' })]);
     const { report } = submitRequirements(cwd, started.task.taskId, []);
     expect(report.requirementStats.total).toBe(1);
@@ -240,7 +240,7 @@ describe('version relation evidence (审查问题 1)', () => {
   async function setupTwo(): Promise<{ cwd: string; taskId: string }> {
     const cwd = makeTempCwd();
     const docx = await writeSampleDocx(cwd);
-    const started = await startTask({ cwd, sources: [{ path: docx }] });
+    const started = await startTask({ cwd, sources: [{ path: docx, role: SourceDocumentRole.PrimaryRequirements }] });
     submitRequirements(cwd, started.task.taskId, [
       proposed({ id: 'REQ-OLD', subject: 'bid_bond.amount', value: 20000, unit: '元', category: RequirementCategory.Content, source: bondSource }),
       proposed({ id: 'REQ-NEW', subject: 'bid_bond.amount', value: 30000, unit: '元', category: RequirementCategory.Content, source: { documentId: 'src-1', blockId: 'b-4', quote: '现将投标保证金修改为人民币叁万元整' } }),
@@ -336,7 +336,7 @@ describe('boundary checks (审查问题 5)', () => {
   test('taskId traversal and relative cwd rejected', async () => {
     const cwd = makeTempCwd();
     const docx = await writeSampleDocx(cwd);
-    await startTask({ cwd, sources: [{ path: docx }] });
+    await startTask({ cwd, sources: [{ path: docx, role: SourceDocumentRole.PrimaryRequirements }] });
     expect(() => submitRequirements(cwd, '../evil', [])).toThrow(/非法 taskId/);
     await expect(startTask({ cwd: 'relative/path', sources: [] })).rejects.toThrow(/绝对路径/);
   });
@@ -344,7 +344,7 @@ describe('boundary checks (审查问题 5)', () => {
   test('symlink outside workspace pointing into another task is rejected', async () => {
     const cwd = makeTempCwd();
     const docx = await writeSampleDocx(cwd);
-    const started = await startTask({ cwd, sources: [{ path: docx }] });
+    const started = await startTask({ cwd, sources: [{ path: docx, role: SourceDocumentRole.PrimaryRequirements }] });
     const target = path.join(started.task.workspacePath, 'requirements.json');
     fs.writeFileSync(target, '[]');
     const link = path.join(cwd, ' innocent-link.docx'.trim());
@@ -358,9 +358,9 @@ describe('boundary checks (审查问题 5)', () => {
     const other = makeTempCwd();
     const docx = await writeSampleDocx(cwd);
     configureRequirementsBoundary({ getAllowedCwds: () => [other] });
-    await expect(startTask({ cwd, sources: [{ path: docx }] })).rejects.toThrow(/会话归属/);
+    await expect(startTask({ cwd, sources: [{ path: docx, role: SourceDocumentRole.PrimaryRequirements }] })).rejects.toThrow(/会话归属/);
     configureRequirementsBoundary({ getAllowedCwds: () => [cwd] });
-    const ok = await startTask({ cwd, sources: [{ path: docx }] });
+    const ok = await startTask({ cwd, sources: [{ path: docx, role: SourceDocumentRole.PrimaryRequirements }] });
     expect(ok.task.taskId).toMatch(/^req-[0-9a-f]{8}$/);
   });
 });

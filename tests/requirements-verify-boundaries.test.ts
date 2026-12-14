@@ -14,7 +14,7 @@ import { listPendingConfirmations, resolveConfirmation } from '../src/main/offic
 import { getTaskReport,startTask, submitRequirements } from '../src/main/office/requirements/taskEntry';
 import { configureVerifyContext,verifyTask } from '../src/main/office/requirements/verify';
 import { loadTask } from '../src/main/office/requirements/workspace';
-import { VerificationStatus } from '../src/shared/office/requirements/constants';
+import { SourceDocumentRole, VerificationStatus } from '../src/shared/office/requirements/constants';
 import type { ProposedRequirement } from '../src/shared/office/requirements/types';
 
 const tempDirs: string[] = [];
@@ -68,7 +68,7 @@ function req(id: string, subject: string, value: string | number, extra: Partial
 
 async function setup(dir: string, sourceBody: string, reqs: ProposedRequirement[]): Promise<{ cwd: string; taskId: string }> {
   const source = await writeDocx(dir, 'source.docx', sourceBody);
-  const started = await startTask({ cwd: dir, sources: [{ path: source }] });
+  const started = await startTask({ cwd: dir, sources: [{ path: source, role: SourceDocumentRole.PrimaryRequirements }] });
   submitRequirements(dir, started.task.taskId, reqs);
   return { cwd: dir, taskId: started.task.taskId };
 }
@@ -143,7 +143,7 @@ describe('4 delivery gate aggregates coverage gaps / unconfirmed / conflicts', (
     const dir = tmp();
     const sourceBody = SOURCE + para(run('投标保证金须为贰万元整。')) + para(run('投标保证金须为伍万元整。'));
     const source = await writeDocx(dir, 'source.docx', sourceBody);
-    const started = await startTask({ cwd: dir, sources: [{ path: source }], missingAttachments: ['附件三.pdf'] });
+    const started = await startTask({ cwd: dir, sources: [{ path: source, role: SourceDocumentRole.PrimaryRequirements }], missingAttachments: ['附件三.pdf'] });
     submitRequirements(dir, started.task.taskId, [
       req('R-FONT', 'body.font_size', 12),
       req('R-UNCONF', 'qualification.license', '具备资质', { category: 'qualification', source: { documentId: 'src-1', blockId: 'b-0', quote: '正文须使用小四号字体' } }),
@@ -164,7 +164,7 @@ describe('5 superseded exclusion and operator dispatch', () => {
     const dir = tmp();
     const sourceBody = SOURCE + para(run('投标保证金须为贰万元整。')) + para(run('现将投标保证金修改为人民币叁万元整。'));
     const source = await writeDocx(dir, 'source.docx', sourceBody);
-    const started = await startTask({ cwd: dir, sources: [{ path: source }] });
+    const started = await startTask({ cwd: dir, sources: [{ path: source, role: SourceDocumentRole.PrimaryRequirements }] });
     submitRequirements(dir, started.task.taskId, [
       req('R-OLD', 'field.bond', '20000', { source: { documentId: 'src-1', blockId: 'b-3', quote: '投标保证金须为贰万元整' } }),
       req('R-NEW', 'field.bond', '30000', { source: { documentId: 'src-1', blockId: 'b-4', quote: '现将投标保证金修改为人民币叁万元整' } }),
@@ -176,7 +176,7 @@ describe('5 superseded exclusion and operator dispatch', () => {
     }]);
     const pending = listPendingConfirmations(dir);
     expect(pending).toHaveLength(1);
-    resolveConfirmation(dir, started.task.taskId, pending[0].relationKey, 'confirm');
+    resolveConfirmation(dir, started.task.taskId, pending[0].relationKey, 'confirm', pending[0].candidateRevision, pending[0].fingerprint);
     const artifact = await writeDocx(dir, 'artifact.docx', para(run('保证金30000元。', 24)) + sect(1440));
     const { results, report } = await verifyTask(dir, started.task.taskId, artifact);
     expect(results.map(r => r.requirementId)).toEqual(['R-NEW']);
@@ -221,7 +221,7 @@ describe('boundary: pending queue corruption and recovery', () => {
     const dir = tmp();
     const sourceBody = SOURCE + para(run('投标保证金须为贰万元整。')) + para(run('现将投标保证金修改为人民币叁万元整。'));
     const source = await writeDocx(dir, 'source.docx', sourceBody);
-    const started = await startTask({ cwd: dir, sources: [{ path: source }] });
+    const started = await startTask({ cwd: dir, sources: [{ path: source, role: SourceDocumentRole.PrimaryRequirements }] });
     submitRequirements(dir, started.task.taskId, [
       req('R-OLD', 'field.bond', '20000', { source: { documentId: 'src-1', blockId: 'b-3', quote: '投标保证金须为贰万元整' } }),
       req('R-NEW', 'field.bond', '30000', { source: { documentId: 'src-1', blockId: 'b-4', quote: '现将投标保证金修改为人民币叁万元整' } }),
@@ -253,7 +253,7 @@ describe('round3: concurrency, inherited runs, wrapped runs, per-side pgMar, rul
     const dir = tmp();
     const sourceBody = SOURCE + para(run('投标保证金须为贰万元整。')) + para(run('现将投标保证金修改为人民币叁万元整。'));
     const source = await writeDocx(dir, 'source.docx', sourceBody);
-    const started = await startTask({ cwd: dir, sources: [{ path: source }] });
+    const started = await startTask({ cwd: dir, sources: [{ path: source, role: SourceDocumentRole.PrimaryRequirements }] });
     submitRequirements(dir, started.task.taskId, [
       req('R-OLD', 'field.bond', '20000', { source: { documentId: 'src-1', blockId: 'b-3', quote: '投标保证金须为贰万元整' } }),
       req('R-NEW', 'field.bond', '30000', { source: { documentId: 'src-1', blockId: 'b-4', quote: '现将投标保证金修改为人民币叁万元整' } }),
@@ -266,7 +266,7 @@ describe('round3: concurrency, inherited runs, wrapped runs, per-side pgMar, rul
     const verifyPromise = verifyTask(dir, started.task.taskId, artifact);
     await new Promise(r => setImmediate(r));
     const pending = listPendingConfirmations(dir);
-    resolveConfirmation(dir, started.task.taskId, pending[0].relationKey, 'confirm');
+    resolveConfirmation(dir, started.task.taskId, pending[0].relationKey, 'confirm', pending[0].candidateRevision, pending[0].fingerprint);
     const first = await verifyPromise;
     expect(first.retryRequired).toBe(true);
     const [a, b] = await Promise.all([
@@ -298,11 +298,13 @@ describe('round3: concurrency, inherited runs, wrapped runs, per-side pgMar, rul
     expect(second.results[0].status).toBe(VerificationStatus.Failed);
   });
 
-  test('pgMar with only top attribute: left target 0 → uncheckable not passed', async () => {
+  test('pgMar with only top attribute: left side missing → uncheckable not passed', async () => {
     const dir = tmp();
     const body = para(run('正文。', 24)) + '<w:sectPr><w:pgMar w:top="1440"/></w:sectPr>';
     const artifact = await writeDocx(dir, 'artifact.docx', body);
-    const { cwd, taskId } = await setup(dir, SOURCE, [req('R-MAR', 'page.margins.left', 0, { source: { documentId: 'src-1', blockId: 'b-1', quote: '左边距须为25.4毫米' } })]);
+    // 值须与引文自洽（审查 B：与原文矛盾的值现被拒绝，不再经旧 bug 落库），
+    // 本用例验证的是「pgMar 缺 left 属性 → uncheckable」，与目标值无关。
+    const { cwd, taskId } = await setup(dir, SOURCE, [req('R-MAR', 'page.margins.left', 25.4, { source: { documentId: 'src-1', blockId: 'b-1', quote: '左边距须为25.4毫米' } })]);
     const { results } = await verifyTask(cwd, taskId, artifact);
     expect(results[0].status).toBe(VerificationStatus.Uncheckable);
   });
@@ -335,7 +337,7 @@ describe('round4: corrupt and partial parse must not prove absence', () => {
     expect(results[0].status).toBe(VerificationStatus.Uncheckable);
     expect(results[0].limitation).toMatch(/解析失败/);
   });
-  test('partial parse (sdt): structural checks uncheckable; field presence provable', async () => {
+  test('partial parse (sdt): structural checks uncheckable; field uncheckable without mapping (复核 P0-1)', async () => {
     const dir = tmp();
     const body = '<w:sdt><w:sdtContent>' + para(run('第一章 总则', 24)) + '</w:sdtContent></w:sdt>' + para(run('保证金30000元。', 24)) + sect(1440);
     const artifact = await writeDocx(dir, 'artifact.docx', body);
@@ -349,7 +351,8 @@ describe('round4: corrupt and partial parse must not prove absence', () => {
     const field = results.find(r => r.requirementId === 'R-FIELD')!;
     const miss = results.find(r => r.requirementId === 'R-MISS')!;
     expect(sec.status).toBe(VerificationStatus.Uncheckable);
-    expect(field.status).toBe(VerificationStatus.Passed);
+    // field 无字段级位置映射：即便唯一命中也不判 passed（复核 P0-1）
+    expect(field.status).toBe(VerificationStatus.Uncheckable);
     expect(miss.status).toBe(VerificationStatus.Uncheckable);
   });
 });
@@ -454,7 +457,7 @@ test.each(['header1', 'footer1'])('malformed %s is reported as unread', async (p
   const zip = await JSZip.loadAsync(fs.readFileSync(source));
   zip.file(`word/${part}.xml`, '<w:hdr><w:p>bad');
   fs.writeFileSync(source, await zip.generateAsync({ type: 'nodebuffer' }));
-  const started = await startTask({ cwd: dir, sources: [{ path: source }] });
+  const started = await startTask({ cwd: dir, sources: [{ path: source, role: SourceDocumentRole.PrimaryRequirements }] });
   const reason = started.task.documents[0].readFailureReason ?? '';
   expect(reason).toContain('未读取');
   expect(reason).toContain(part);

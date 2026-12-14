@@ -7,7 +7,7 @@ import os from 'os';
 import path from 'path';
 import { afterEach, describe, expect, test } from 'vitest';
 
-import { ExtractionStatus, RequirementsTaskStatus } from '../../../shared/office/requirements/constants';
+import { ExtractionStatus, RequirementsTaskStatus, SourceDocumentRole } from '../../../shared/office/requirements/constants';
 import type { ProposedRequirement } from '../../../shared/office/requirements/types';
 import { getTaskReport, startTask, submitRequirements } from './taskEntry';
 import { loadTask } from './workspace';
@@ -46,7 +46,7 @@ describe('versioned storage consistency (审查问题 4)', () => {
   test('interrupted staging write does not affect the committed version', async () => {
     const cwd = makeTempCwd();
     const docx = await writeDocx(cwd, ['正文须使用小四号字体。']);
-    const started = await startTask({ cwd, sources: [{ path: docx }] });
+    const started = await startTask({ cwd, sources: [{ path: docx, role: SourceDocumentRole.PrimaryRequirements }] });
     submitRequirements(cwd, started.task.taskId, [proposed('REQ-A')]);
     const before = getTaskReport(cwd, started.task.taskId)!;
     // 模拟中断：staging 残留半成品，指针未更新
@@ -65,7 +65,7 @@ describe('versioned storage consistency (审查问题 4)', () => {
   test('corrupt pointer recovers to latest complete version', async () => {
     const cwd = makeTempCwd();
     const docx = await writeDocx(cwd, ['正文须使用小四号字体。']);
-    const started = await startTask({ cwd, sources: [{ path: docx }] });
+    const started = await startTask({ cwd, sources: [{ path: docx, role: SourceDocumentRole.PrimaryRequirements }] });
     submitRequirements(cwd, started.task.taskId, [proposed('REQ-A')]);
     const dir = started.task.workspacePath;
     submitRequirements(cwd, started.task.taskId, [proposed('REQ-B')]);
@@ -81,7 +81,7 @@ describe('versioned storage consistency (审查问题 4)', () => {
   test.each(['requirements.json', 'relations.json'])('incomplete %s rolls back to committed backup', async (file) => {
     const cwd = makeTempCwd();
     const docx = await writeDocx(cwd, ['正文须使用小四号字体。']);
-    const started = await startTask({ cwd, sources: [{ path: docx }] });
+    const started = await startTask({ cwd, sources: [{ path: docx, role: SourceDocumentRole.PrimaryRequirements }] });
     submitRequirements(cwd, started.task.taskId, [proposed('REQ-A')]);
     submitRequirements(cwd, started.task.taskId, [proposed('REQ-B')]);
     const dir = started.task.workspacePath;
@@ -95,7 +95,7 @@ describe('versioned storage consistency (审查问题 4)', () => {
   test('missing requirements file rolls back to committed backup', async () => {
     const cwd = makeTempCwd();
     const docx = await writeDocx(cwd, ['正文须使用小四号字体。']);
-    const started = await startTask({ cwd, sources: [{ path: docx }] });
+    const started = await startTask({ cwd, sources: [{ path: docx, role: SourceDocumentRole.PrimaryRequirements }] });
     submitRequirements(cwd, started.task.taskId, [proposed('REQ-A')]);
     submitRequirements(cwd, started.task.taskId, [proposed('REQ-B')]);
     const dir = started.task.workspacePath;
@@ -107,7 +107,7 @@ describe('versioned storage consistency (审查问题 4)', () => {
   test('does not promote an uncommitted complete directory after pointer corruption', async () => {
     const cwd = makeTempCwd();
     const docx = await writeDocx(cwd, ['正文须使用小四号字体。']);
-    const started = await startTask({ cwd, sources: [{ path: docx }] });
+    const started = await startTask({ cwd, sources: [{ path: docx, role: SourceDocumentRole.PrimaryRequirements }] });
     submitRequirements(cwd, started.task.taskId, [proposed('REQ-A')]);
     submitRequirements(cwd, started.task.taskId, [proposed('REQ-B')]);
     const dir = started.task.workspacePath;
@@ -123,7 +123,7 @@ describe('v2 -> v3 migration revalidates ALL items (审查问题 1)', () => {
   test('v2 confirmed without v3 direction check is downgraded; partial resubmit keeps downgrade', async () => {
     const cwd = makeTempCwd();
     const docx = await writeDocx(cwd, ['正文须使用小四号字体。', '系统响应时间不得超过5秒。']);
-    const started = await startTask({ cwd, sources: [{ path: docx }] });
+    const started = await startTask({ cwd, sources: [{ path: docx, role: SourceDocumentRole.PrimaryRequirements }] });
     // v3 语义下确认一条（font），另构造一条"v2 会确认但 v3 不会"的项：
     // gte + 无方向标记引文（v2 无方向校验）——先以合法形态提交再篡改存储模拟 v2 台账
     submitRequirements(cwd, started.task.taskId, [proposed('REQ-FONT')]);
@@ -148,7 +148,7 @@ describe('v2 -> v3 migration revalidates ALL items (审查问题 1)', () => {
 
     // 加载触发迁移：全部按 v3 重验——REQ-FONT 仍 confirmed，REQ-V2（gte 方向不符）降级
     const migrated = getTaskReport(cwd, started.task.taskId)!;
-    expect(migrated.task.schemaVersion).toBe(4);
+    expect(migrated.task.schemaVersion).toBe(5);
     expect(migrated.requirementStats.byStatus[ExtractionStatus.Confirmed]).toBe(1);
     expect(migrated.requirementStats.byStatus[ExtractionStatus.NeedsReview]).toBe(1);
     const reqsAfter = loadTask(cwd, started.task.taskId)!.requirements;
@@ -163,7 +163,7 @@ describe('v2 -> v3 migration revalidates ALL items (审查问题 1)', () => {
     expect(afterPartial.find(r => r.id === 'REQ-V2')!.extractionStatus).toBe(ExtractionStatus.NeedsReview);
     // 再次读取一致
     const reread = getTaskReport(cwd, started.task.taskId)!;
-    expect(reread.task.schemaVersion).toBe(4);
+    expect(reread.task.schemaVersion).toBe(5);
     expect(reread.task.status).toBe(RequirementsTaskStatus.Partial);
   });
 });

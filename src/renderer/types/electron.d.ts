@@ -1979,10 +1979,13 @@ interface IElectronAPI {
       taskId: string;
       relationKey: string;
       decision: import('../../../shared/office/requirements/constants').ConfirmationDecision;
+      candidateRevision?: number;
+      fingerprint?: string;
     }) => Promise<{
       decision: import('../../../shared/office/requirements/constants').ConfirmationDecision;
       relationKey: string;
       report: import('../../../shared/office/requirements/types').RequirementsTaskReport | null;
+      idempotent?: boolean;
     }>;
   };
   artifact: {

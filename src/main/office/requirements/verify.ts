@@ -35,9 +35,22 @@ import { withTaskLock } from './taskLock';
 import { CN_FONT_SIZE_PT } from './validate';
 import { loadTask, saveTaskFiles, workspaceRoot } from './workspace';
 
-export const VERIFIER_VERSION = 'p2-first-batch-2'; // 审查五轮：判定语义变更必须提升（损坏/部分解析分流、载体缺口）
+export const VERIFIER_VERSION = 'p2-first-batch-3'; // 复核 P0-1：字段位置校验 + 边距单位归一 + 空标题拦截
 const TWIPS_PER_MM = 56.6929;
 const MARGIN_TOLERANCE_MM = 0.5;
+
+/** 长度单位归一（复核 P0-1）：厘米/毫米/米/英寸/磅/twips → mm；未知单位返回 null。 */
+function lengthToMm(value: number, unit?: string): number | null {
+  const u = (unit ?? 'mm').trim().toLowerCase();
+  const table: Record<string, number> = {
+    mm: 1, 毫米: 1, cm: 10, 厘米: 10, m: 1000, 米: 1000,
+    inch: 25.4, in: 25.4, 英寸: 25.4, pt: 0.352778, 磅: 0.352778,
+    twips: 1 / TWIPS_PER_MM,
+  };
+  const factor = table[u];
+  if (factor === undefined) return null;
+  return value * factor;
+}
 
 function sha(buffer: Buffer): string {
   return createHash('sha256').update(buffer).digest('hex');
@@ -196,14 +209,21 @@ function checkRequirement(
     }
     if (typeof value !== 'number') {
       result.status = VerificationStatus.Uncheckable;
-      result.limitation = '页边距目标须为 mm 数值';
+      result.limitation = '页边距目标须为数值';
+      return result;
+    }
+    // 复核 P0-1：目标按 unit 归一 mm（2 厘米 → 20mm）；未知单位降级 uncheckable
+    const targetMm = lengthToMm(value, requirement.unit);
+    if (targetMm === null) {
+      result.status = VerificationStatus.Uncheckable;
+      result.limitation = `页边距目标单位 ${requirement.unit ?? '(无)'} 无法归一，不判通过/失败`;
       return result;
     }
     const measuredMm = (layout.marginsTwips[0][side] as number) / TWIPS_PER_MM;
     result.measuredValue = Number(measuredMm.toFixed(2));
-    const ok = requirement.operator === 'gte' ? measuredMm >= value - MARGIN_TOLERANCE_MM
-      : requirement.operator === 'lte' ? measuredMm <= value + MARGIN_TOLERANCE_MM
-        : Math.abs(measuredMm - value) <= MARGIN_TOLERANCE_MM;
+    const ok = requirement.operator === 'gte' ? measuredMm >= targetMm - MARGIN_TOLERANCE_MM
+      : requirement.operator === 'lte' ? measuredMm <= targetMm + MARGIN_TOLERANCE_MM
+        : Math.abs(measuredMm - targetMm) <= MARGIN_TOLERANCE_MM;
     result.status = ok ? VerificationStatus.Passed : VerificationStatus.Failed;
     return result;
   }
@@ -211,13 +231,32 @@ function checkRequirement(
   if (subject.startsWith('field.')) {
     result.method = VerificationMethod.FieldValue;
     const needle = String(value ?? '').replace(/\s+/g, '');
-    const hitBlock = parsed.blocks.find(b => b.text.replace(/\s+/g, '').includes(needle));
-    result.measuredValue = needle || null;
-    if (hitBlock) result.artifactAnchor = { kind: 'docx', bodyIndex: hitBlock.anchor.kind === 'docx' ? hitBlock.anchor.bodyIndex : -1, artifactPath };
-    result.status = needle && hitBlock ? VerificationStatus.Passed : (partial ? VerificationStatus.Uncheckable : VerificationStatus.Failed);
-    result.limitation = partial && !hitBlock
-      ? '部分解析：未读到不等于不存在；仅存在性检查，字段位置校验待 P2.2 字段映射'
-      : '仅存在性检查；字段位置校验待 P2.2 字段映射';
+    if (!needle) {
+      result.status = VerificationStatus.Uncheckable;
+      result.limitation = 'field.* 值为空，无法执行存在性检查';
+      return result;
+    }
+    // 复核 P0-1：字段无唯一目标锚点时不得 passed。产物中命中该 needle 的块 > 1 个或 0 个
+    // → 定位不清归 uncheckable 并列缺口；仅当唯一命中且该块确为字段定位时才可判。
+    const hitBlocks = parsed.blocks.filter(b => b.text.replace(/\s+/g, '').includes(needle));
+    result.measuredValue = needle;
+    if (hitBlocks.length === 0) {
+      result.status = partial ? VerificationStatus.Uncheckable : VerificationStatus.Failed;
+      result.limitation = partial
+        ? '部分解析：未读到不等于不存在；字段位置校验待 P2.2 字段映射'
+        : '字段值未在产物中出现';
+      return result;
+    }
+    if (hitBlocks.length > 1) {
+      // 多个同名标签/多处命中 → 无法确定唯一目标位置，不得 passed
+      result.status = VerificationStatus.Uncheckable;
+      result.limitation = `字段值在产物中命中 ${hitBlocks.length} 处，无法确定唯一目标锚点，需字段映射定位`;
+      return result;
+    }
+    const hitBlock = hitBlocks[0];
+    result.artifactAnchor = { kind: 'docx', bodyIndex: hitBlock.anchor.kind === 'docx' ? hitBlock.anchor.bodyIndex : -1, artifactPath };
+    result.status = VerificationStatus.Uncheckable;
+    result.limitation = '字段存在但无字段级位置映射（应填位置 vs 实际位置未核对），不判通过；待 P2.2 字段映射';
     return result;
   }
 

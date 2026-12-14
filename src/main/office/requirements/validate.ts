@@ -17,6 +17,8 @@ import {
   RequirementsErrorClass,
   RequirementsTaskStage,
   RequirementStrength,
+  SourceBlockType,
+  SourceDocumentRole,
   VerificationMethod,
   VerificationStatus,
 } from '../../../shared/office/requirements/constants';
@@ -117,6 +119,26 @@ export const CN_FONT_SIZE_PT: Record<string, number> = {
   四号: 14, 小四: 12, 五号: 10.5, 小五: 9, 六号: 7.5, 小六: 6.5, 七号: 5.5, 八号: 5,
 };
 
+/**
+ * 从引文提取实际出现的字号（pt），按**完整词**解析（审查 E + 复核 P0-3）。
+ * 只有「X号」（如「四号」）或「小X」（如「小四」，可省略「号」）才构成字号词元；
+ * 孤立的「四」（如「第四章」）不是字号，跳过。
+ */
+export function extractFontSizePts(quote: string): number[] {
+  const pts: number[] = [];
+  const re = /(小)?([初一二三四五六七八])(号)?/g;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(quote)) !== null) {
+    const isSmall = m[1] === '小';
+    const hasHao = m[3] === '号';
+    if (!isSmall && !hasHao) continue; // 孤立数字字（第四章）非字号词元
+    const key = isSmall ? `小${m[2]}` : `${m[2]}号`;
+    const pt = CN_FONT_SIZE_PT[key];
+    if (pt !== undefined) pts.push(pt);
+  }
+  return pts;
+}
+
 // ---------------------------------------------------------------------------
 // 比较方向与数值归属（审查问题 2：数值出现在引文 ≠ 对象/方向/单位已核实）
 // ---------------------------------------------------------------------------
@@ -179,48 +201,23 @@ function extractQuoteDates(quote: string): string[] {
   return out;
 }
 
-function checkValueAgainstQuote(
+/** 按 subject 判断值的语义类型（复核 P0-3：按 subject 区分编号/数值/字号/日期）。 */
+function valueKind(subject: string): 'identifier' | 'font_size' | 'field' | 'date' | 'general' {
+  if (subject.startsWith('field.')) return 'field';
+  if (subject === 'body.font_size' || subject.endsWith('.font_size')) return 'font_size';
+  if (/(编号|号码|代码|编码|code|number|no\.?|序列号)/i.test(subject)) return 'identifier';
+  if (/(截止|期限|日期|deadline|date|time|时间)/i.test(subject)) return 'date';
+  return 'general';
+}
+
+/** 统一数值校验：数字串与 number 走同一方向/量纲/对象路径（复核 P0-3）。 */
+function checkNumericValue(
   proposed: ProposedRequirement,
+  numericValue: number,
   quote: string,
 ): ContentCheck {
-  const { operator, value, unit } = proposed;
-  if (operator === RequirementOperator.Exists) {
-    return { field: 'value', status: ContentCheckStatus.Consistent, detail: 'exists 操作符无值校验' };
-  }
-  if (operator === RequirementOperator.Custom || value === undefined || value === null) {
-    return { field: 'value', status: ContentCheckStatus.Unverifiable, detail: '语义值无法确定性核验，需人工复核' };
-  }
-  const normalizedQuote = normalizeForSearch(quote);
-
-  if (typeof value === 'string') {
-    const str = value.trim();
-    const isoMatch = /^(\d{4}-\d{2}-\d{2})(T\d{2}:\d{2})?/.exec(str);
-    if (isoMatch) {
-      const quoteDates = extractQuoteDates(quote);
-      const ok = quoteDates.some(d => d === str || (d.startsWith(isoMatch[1]) && (!isoMatch[2] || d.includes(isoMatch[2]))));
-      return ok
-        ? { field: 'value', status: ContentCheckStatus.Consistent, detail: '日期与引文一致' }
-        : {
-          field: 'value',
-          status: quoteDates.length > 0 ? ContentCheckStatus.Inconsistent : ContentCheckStatus.Unverifiable,
-          detail: `引文日期=${quoteDates.join('|') || '无'}`,
-        };
-    }
-    if (str in CN_FONT_SIZE_PT) {
-      return normalizedQuote.includes(str)
-        ? { field: 'value', status: ContentCheckStatus.Consistent, detail: '字号名见于引文' }
-        : { field: 'value', status: ContentCheckStatus.Inconsistent, detail: `引文不含字号名 ${str}` };
-    }
-    return normalizedQuote.includes(normalizeForSearch(str))
-      ? { field: 'value', status: ContentCheckStatus.Consistent, detail: '字符串值见于引文' }
-      : { field: 'value', status: ContentCheckStatus.Unverifiable, detail: '字符串值未逐字见于引文（可能是归一化/换算），需人工复核' };
-  }
-
-  if (typeof value === 'boolean') {
-    return { field: 'value', status: ContentCheckStatus.Unverifiable, detail: '布尔语义无法确定性核验' };
-  }
-
-  const base = submittedBaseValue(value, unit);
+  const { operator, unit } = proposed;
+  const base = submittedBaseValue(numericValue, unit);
   const candidates = extractQuoteNumbers(quote);
   const direction = quoteDirection(quote);
 
@@ -257,23 +254,210 @@ function checkValueAgainstQuote(
   if (candidates.some(c => Math.abs(c - base) < 1e-9)) {
     return { field: 'value', status: ContentCheckStatus.Consistent, detail: `数值与引文一致（${base}）` };
   }
-  for (const [name, pt] of Object.entries(CN_FONT_SIZE_PT)) {
-    if (normalizedQuote.includes(name) && Math.abs(pt - value) < 1e-9) {
-      return { field: 'value', status: ContentCheckStatus.Consistent, detail: `引文字号 ${name}=${pt}pt 与提交值一致` };
-    }
+  // 字号仅按完整词元消费（复核 P0-3）：不再用 includes 子串匹配
+  const fontPts = extractFontSizePts(quote);
+  if (fontPts.some(pt => Math.abs(pt - numericValue) < 1e-9)) {
+    return { field: 'value', status: ContentCheckStatus.Consistent, detail: `引文字号 ${numericValue}pt 与提交值一致` };
   }
-  if (candidates.length > 0) {
-    return { field: 'value', status: ContentCheckStatus.Inconsistent, detail: `提交值 ${base} 与引文数值 ${candidates.join('|')} 不一致` };
+  if (candidates.length > 0 || fontPts.length > 0) {
+    return { field: 'value', status: ContentCheckStatus.Inconsistent, detail: `提交值 ${base} 与引文数值 ${candidates.join('|')}${fontPts.length > 0 ? ` 或字号 ${fontPts.join('|')}pt` : ''} 不一致` };
   }
   return { field: 'value', status: ContentCheckStatus.Unverifiable, detail: '引文无可提取数值，需人工复核' };
 }
 
-const MANDATORY_MARKERS = /(应|须|必须|不得|禁止|严禁|★|▲|实质性|否决|无效)/;
-const RECOMMENDED_MARKERS = /(宜|可|建议|参考|鼓励)/;
+/** 提取引文中的编号/代码词元（复核 P0-3）：完整词元，含前导零/分隔符。 */
+function extractIdentifierTokens(quote: string): string[] {
+  const tokens: string[] = [];
+  const re = /(?:^|[^A-Za-z0-9])([A-Za-z0-9]+(?:[._-][A-Za-z0-9]+)*)(?=[^A-Za-z0-9]|$)/g;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(quote)) !== null) {
+    tokens.push(m[1]);
+  }
+  return tokens;
+}
+
+function checkValueAgainstQuote(
+  proposed: ProposedRequirement,
+  quote: string,
+): ContentCheck {
+  const { operator, value } = proposed;
+  const kind = valueKind(proposed.subject);
+  if (operator === RequirementOperator.Exists) {
+    return { field: 'value', status: ContentCheckStatus.Consistent, detail: 'exists 操作符无值校验' };
+  }
+  if (operator === RequirementOperator.Custom || value === undefined || value === null) {
+    return { field: 'value', status: ContentCheckStatus.Unverifiable, detail: '语义值无法确定性核验，需人工复核' };
+  }
+  // 复核 P0-3：空值不得通过任何存在性/字符串检查
+  if (typeof value === 'string' && value.trim() === '') {
+    return { field: 'value', status: ContentCheckStatus.Inconsistent, detail: '值为空字符串，不得作为确定性校验通过' };
+  }
+  const normalizedQuote = normalizeForSearch(quote);
+
+  // field.*：值填对与否归 verify 层字段定位检查（方案 §4.2）。提取层尽力校验：
+  // 值能在来源引文自洽（数值或字符串存在）→ consistent；否则 unverifiable（可能是产物侧
+  // 存在性 needle，不因找不到就判 inconsistent 拒绝落库）。空值一律拦截。
+  if (kind === 'field') {
+    if (typeof value === 'string' && value.trim() === '') {
+      return { field: 'value', status: ContentCheckStatus.Inconsistent, detail: 'field.* 值为空字符串，不得作为确定性校验通过' };
+    }
+    if (typeof value === 'number') {
+      const candidates = extractQuoteNumbers(quote);
+      return candidates.some(c => Math.abs(c - value) < 1e-9)
+        ? { field: 'value', status: ContentCheckStatus.Consistent, detail: 'field 值见于来源引文' }
+        : { field: 'value', status: ContentCheckStatus.Unverifiable, detail: 'field 值未见于来源引文（可能是产物存在性 needle，填对与否归回验层）' };
+    }
+    const str = String(value).trim();
+    if (/^(0|[1-9]\d*)(\.\d+)?$/.test(str)) {
+      const candidates = extractQuoteNumbers(quote);
+      return candidates.some(c => Math.abs(c - Number(str)) < 1e-9)
+        ? { field: 'value', status: ContentCheckStatus.Consistent, detail: 'field 值见于来源引文' }
+        : { field: 'value', status: ContentCheckStatus.Unverifiable, detail: 'field 值未见于来源引文（可能是产物存在性 needle，填对与否归回验层）' };
+    }
+    return normalizeForSearch(quote).includes(str)
+      ? { field: 'value', status: ContentCheckStatus.Consistent, detail: 'field 值见于来源引文' }
+      : { field: 'value', status: ContentCheckStatus.Unverifiable, detail: 'field 值未见于来源引文（可能是产物存在性 needle，填对与否归回验层）' };
+  }
+
+  if (typeof value === 'string') {
+    const str = value.trim();
+
+    // 日期型：严格精度对齐（复核 P0-3 time）
+    if (kind === 'date') {
+      const re = /^(\d{4}-\d{2}-\d{2})(?:T(\d{2}:\d{2}(?::\d{2})?))?$/;
+      const m = re.exec(str);
+      if (m) {
+        const quoteDates = extractQuoteDates(quote);
+        const submittedHasMinute = Boolean(m[2]);
+        const ok = quoteDates.some(d => d === str);
+        if (ok) return { field: 'value', status: ContentCheckStatus.Consistent, detail: '日期与引文一致' };
+        if (submittedHasMinute) {
+          // 提交含时间（分或秒），须与引文时间完全一致；秒级不匹配即不一致
+          return { field: 'value', status: ContentCheckStatus.Inconsistent, detail: `引文日期=${quoteDates.join('|') || '无'}，提交 ${str} 时间不匹配` };
+        }
+        // 提交仅日期：引文含时间则不能确认
+        const quoteHasTime = quoteDates.some(d => d.includes('T'));
+        if (quoteHasTime) {
+          return { field: 'value', status: ContentCheckStatus.Unverifiable, detail: `引文含时间（${quoteDates.join('|')}），提交仅日期不能确认一致` };
+        }
+        const okDate = quoteDates.some(d => d === str);
+        return okDate
+          ? { field: 'value', status: ContentCheckStatus.Consistent, detail: '日期与引文一致' }
+          : { field: 'value', status: ContentCheckStatus.Inconsistent, detail: `引文日期=${quoteDates.join('|') || '无'}` };
+      }
+      return { field: 'value', status: ContentCheckStatus.Unverifiable, detail: '日期格式无法解析，需人工复核' };
+    }
+
+    // 字号：完整词元（复核 P0-3）
+    if (kind === 'font_size') {
+      const quotePts = extractFontSizePts(quote);
+      if (quotePts.length === 0) {
+        return { field: 'value', status: ContentCheckStatus.Unverifiable, detail: '引文无可识别字号，需人工复核' };
+      }
+      const targetPts = str in CN_FONT_SIZE_PT
+        ? [CN_FONT_SIZE_PT[str]]
+        : /^\d+(\.\d+)?$/.test(str) ? [Number(str)] : [];
+      if (targetPts.length === 0) {
+        return { field: 'value', status: ContentCheckStatus.Unverifiable, detail: '字号值无法解析，需人工复核' };
+      }
+      return quotePts.includes(targetPts[0])
+        ? { field: 'value', status: ContentCheckStatus.Consistent, detail: `引文字号与提交 ${str} 一致` }
+        : { field: 'value', status: ContentCheckStatus.Inconsistent, detail: `引文字号（${quotePts.join('|')}pt）与提交 ${str} 不符` };
+    }
+
+    // 编号：逐字保真，完整词元相等（001.50 ≠ 1.5）
+    if (kind === 'identifier') {
+      return extractIdentifierTokens(quote).includes(str)
+        ? { field: 'value', status: ContentCheckStatus.Consistent, detail: '编号逐字见于引文' }
+        : { field: 'value', status: ContentCheckStatus.Inconsistent, detail: `编号 ${str} 未逐字见于引文` };
+    }
+
+    // ISO 日期（非 date subject 但仍可能提交日期值）：保留原逻辑
+    const isoMatch = /^(\d{4}-\d{2}-\d{2})(T\d{2}:\d{2})?/.exec(str);
+    if (isoMatch) {
+      const quoteDates = extractQuoteDates(quote);
+      const quoteHasTime = quoteDates.some(d => d.includes('T'));
+      const submittedHasTime = Boolean(isoMatch[2]);
+      if (quoteHasTime && !submittedHasTime) {
+        return { field: 'value', status: ContentCheckStatus.Unverifiable, detail: `引文含时间（${quoteDates.join('|')}），提交仅日期不能确认一致` };
+      }
+      const ok = quoteDates.some(d => d === str || (d.startsWith(isoMatch[1]) && (!isoMatch[2] || d.includes(isoMatch[2]))));
+      return ok
+        ? { field: 'value', status: ContentCheckStatus.Consistent, detail: '日期与引文一致' }
+        : {
+          field: 'value',
+          status: quoteDates.length > 0 ? ContentCheckStatus.Inconsistent : ContentCheckStatus.Unverifiable,
+          detail: `引文日期=${quoteDates.join('|') || '无'}`,
+        };
+    }
+
+    // 一般字符串：若是规范数字串，走统一数值校验；否则逐字存在性
+    if (/^(0|[1-9]\d*)(\.\d+)?$/.test(str)) {
+      return checkNumericValue(proposed, Number(str), quote);
+    }
+    return normalizedQuote.includes(normalizeForSearch(str))
+      ? { field: 'value', status: ContentCheckStatus.Consistent, detail: '字符串值见于引文' }
+      : { field: 'value', status: ContentCheckStatus.Unverifiable, detail: '字符串值未逐字见于引文（可能是归一化/换算），需人工复核' };
+  }
+
+  if (typeof value === 'boolean') {
+    return { field: 'value', status: ContentCheckStatus.Unverifiable, detail: '布尔语义无法确定性核验' };
+  }
+
+  // number：字号 subject 用完整词元；其余走统一数值校验
+  if (kind === 'font_size') {
+    const quotePts = extractFontSizePts(quote);
+    if (quotePts.length === 0) {
+      return { field: 'value', status: ContentCheckStatus.Unverifiable, detail: '引文无可识别字号，需人工复核' };
+    }
+    return quotePts.includes(value)
+      ? { field: 'value', status: ContentCheckStatus.Consistent, detail: `引文字号 ${value}pt 与提交值一致` }
+      : { field: 'value', status: ContentCheckStatus.Inconsistent, detail: `引文字号（${quotePts.join('|')}pt）与提交 ${value}pt 不符` };
+  }
+  return checkNumericValue(proposed, value, quote);
+}
+
+// 义务/豁免/禁止/允许 极性（审查 E + 复核 P0-3）。
+const EXEMPT_MARKERS = /(无须|无需|不必|免于|除非|不需|可免)/;
+const PROHIBIT_MARKERS = /(不得|禁止|严禁|不可)/;
+// 「可」表示允许，不是义务（「可提交」「可延期」）；复合词中的「应」不构成义务（负向后顾排除）。
+const PERMIT_MARKERS = /(可提交|可延期|可免除|可不|可以选择|可自行|可另行)/;
+const OBLIGATE_MARKERS = /(?<![供相适效反呼答对回响])应|必须|应当|务必|须|不得|禁止|严禁/;
+const RECOMMENDED_MARKERS = /(宜|建议|参考|鼓励)/;
+
+/** 分句主体识别（复核 P0-3 actor）：如「乙方」「甲方」等；无明确主体返回 null。 */
+const SUBJECT_MARKERS = /(甲方|乙方|投标人|供应商|招标人|中标人|承包人|发包人|受托方|委托方|采购人)/;
+
+/** 把一个义务引文按分句切分（。；，等）。 */
+function splitClauses(quote: string): string[] {
+  return quote.split(/[。；，;]/).map(s => s.trim()).filter(Boolean);
+}
 
 function checkStrength(proposed: ProposedRequirement, quote: string): ContentCheck {
+  const description = proposed.description?.trim() ?? '';
   if (proposed.strength === RequirementStrength.Mandatory) {
-    return MANDATORY_MARKERS.test(quote)
+    if (EXEMPT_MARKERS.test(quote)) {
+      return { field: 'strength', status: ContentCheckStatus.Unverifiable, detail: '引文含豁免/否定表述（无须、无需、不必、免于、除非），不得据此确认强制性' };
+    }
+    // 允许表述（可提交/可延期）不构成强制义务
+    if (PERMIT_MARKERS.test(quote)) {
+      return { field: 'strength', status: ContentCheckStatus.Unverifiable, detail: '引文为允许表述（可…），不构成强制义务' };
+    }
+    // 禁止 vs 正向义务极性冲突：引文「不得X」，描述却「必须X」→ 语义相反
+    if (PROHIBIT_MARKERS.test(quote) && /(必须|应当|务必|须(?![无]))/.test(description)) {
+      return { field: 'strength', status: ContentCheckStatus.Unverifiable, detail: '引文为禁止表述（不得…），与描述的正向义务（必须…）极性相反，不得确认' };
+    }
+    // 主体绑定：描述/主题内含明确主体时，该主体分句须有义务词，否则「甲方须」不能扩展到「乙方」。
+    const subjectHint = (description + ' ' + proposed.subject).match(SUBJECT_MARKERS);
+    if (subjectHint) {
+      const subject = subjectHint[1];
+      const clauses = splitClauses(quote);
+      const subjectClause = clauses.find(c => c.includes(subject));
+      if (subjectClause && !OBLIGATE_MARKERS.test(subjectClause)) {
+        return { field: 'strength', status: ContentCheckStatus.Unverifiable, detail: `主体 ${subject} 所在分句无义务性表述，不得据此确认强制` };
+      }
+    }
+    return OBLIGATE_MARKERS.test(quote)
       ? { field: 'strength', status: ContentCheckStatus.Consistent, detail: '引文含义务性表述' }
       : { field: 'strength', status: ContentCheckStatus.Unverifiable, detail: '引文无明确义务性标记，强制性需人工确认' };
   }
@@ -284,6 +468,21 @@ function checkStrength(proposed: ProposedRequirement, quote: string): ContentChe
   }
   return { field: 'strength', status: ContentCheckStatus.Unverifiable, detail: 'strength=unknown 待人工确认' };
 }
+
+/**
+ * 来源权威（审查 E + 复核 P0-3）：样本/业务数据/待审稿/未知来源，或 domain_default/template_observation
+ * 起源，不能自行升级为强制标准。省略角色得到的 unknown 同样不确认强制项。
+ */
+const NON_AUTHORITATIVE_ROLES = new Set<SourceDocumentRole>([
+  SourceDocumentRole.Sample,
+  SourceDocumentRole.BusinessData,
+  SourceDocumentRole.ReviewTarget,
+  SourceDocumentRole.Unknown,
+]);
+const NON_EXPLICIT_ORIGINS = new Set<RequirementOrigin>([
+  RequirementOrigin.DomainDefault,
+  RequirementOrigin.TemplateObservation,
+]);
 
 // ---------------------------------------------------------------------------
 // 主校验
@@ -310,6 +509,10 @@ export function validateProposedRequirement(
   if (!doc) fail(RequirementsErrorClass.AnchorInvalid, `来源文件不存在: ${String(proposed.source?.documentId)}`);
   const block = blocks.find(b => b.sourceId === proposed.source?.documentId && b.blockId === proposed.source?.blockId);
   if (!block) fail(RequirementsErrorClass.AnchorInvalid, `来源块不存在: ${String(proposed.source?.blockId)}`);
+  // 复核 P0-4：表级展示文本不能当连续引文，要求单元格证据（block.type === 'table' 拒绝）
+  if (block && block.type === SourceBlockType.Table) {
+    fail(RequirementsErrorClass.AnchorInvalid, '表级块是概览展示，不得作为连续引文锚点；引用须落到单元格（cell）块');
+  }
   const quote = proposed.source?.quote ?? '';
   if (!quote.trim()) {
     fail(RequirementsErrorClass.QuoteNotFound, 'quote 缺失：每条要求必须指向原文');
@@ -328,6 +531,15 @@ export function validateProposedRequirement(
   if (sourceVerified) {
     contentChecks.push(checkValueAgainstQuote(proposed, quote));
     contentChecks.push(checkStrength(proposed, quote));
+    // 来源权威（审查 E）：样本/业务数据/待审稿来源与默认/模板观察起源不能作为强制判据
+    if (proposed.strength === RequirementStrength.Mandatory
+      && (NON_AUTHORITATIVE_ROLES.has(doc.role) || NON_EXPLICIT_ORIGINS.has(proposed.origin))) {
+      contentChecks.push({
+        field: 'authority',
+        status: ContentCheckStatus.Unverifiable,
+        detail: '来源权威不足：样本/业务数据/待审稿来源或默认/模板观察起源不能作为强制判据，须人工确认',
+      });
+    }
     if (proposed.unit) {
       const unitSeen = normalizeForSearch(quote).includes(proposed.unit)
         || (proposed.unit === 'pt' && /号|磅/.test(quote))

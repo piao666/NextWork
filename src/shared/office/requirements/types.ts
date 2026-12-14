@@ -268,6 +268,11 @@ export interface VersionRelation {
   evidence?: RequirementSourceRef;
   /** 仅可信内部通道可置位；MCP 入口强制剥离 */
   userConfirmed?: boolean;
+  /**
+   * 确认时的条款内容指纹（审查 A）：用户确认时主进程计算并随关系持久化。
+   * 下次提交重算双方条款指纹，不一致则旧确认失效（条款已更新，需重新确认）。
+   */
+  confirmedFingerprint?: string;
 }
 
 /** 待用户确认的补遗关系（产品侧确认卡片数据源）。 */
@@ -280,6 +285,27 @@ export interface PendingRelationConfirmation {
   supersededQuote: string;
   addendumQuote: string;
   createdAt: number;
+  /**
+   * 候选版本号（审查 A）：该关系的实质内容变化即递增，防止 A→B→A 的旧卡片再次生效。
+   * 主进程生成；确认时回传并重算比对，不一致则拒绝。
+   */
+  candidateRevision?: number;
+  /**
+   * 候选内容指纹（审查 A）：双方条款 ID、subject/operator/value/unit、来源文件哈希、
+   * 块位置、引文、补遗依据、强制性、范围等的确定性 SHA-256（固定字段序，不依赖对象插入序）。
+   * 主进程生成；渲染层只回传，不得自造。
+   */
+  fingerprint?: string;
+}
+
+/** 版本化确认请求（审查 A）：渲染层点击时回传候选版本+指纹，主进程重读重算后比对。 */
+export interface VersionedConfirmationRequest {
+  cwd: string;
+  taskId: string;
+  relationKey: string;
+  decision: import('./constants').ConfirmationDecision;
+  candidateRevision?: number;
+  fingerprint?: string;
 }
 
 /** 回验绑定（产物+要求+模板+验证器+schema 版本哈希；任一变化→结果失效）。 */

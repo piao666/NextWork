@@ -19326,9 +19326,9 @@ if (sessionAgentId !== 'main') {
     assertCwdAllowed(cwd);
     return listPendingConfirmations(cwd);
   });
-  ipcMain.handle(RequirementsIpc.ResolveConfirmation, (_event, request: { cwd: string; taskId: string; relationKey: string; decision: ConfirmationDecision }) => {
+  ipcMain.handle(RequirementsIpc.ResolveConfirmation, (_event, request: { cwd: string; taskId: string; relationKey: string; decision: ConfirmationDecision; candidateRevision?: number; fingerprint?: string }) => {
     assertCwdAllowed(request.cwd);
-    return resolveConfirmation(request.cwd, request.taskId, request.relationKey, request.decision);
+    return resolveConfirmation(request.cwd, request.taskId, request.relationKey, request.decision, request.candidateRevision, request.fingerprint);
   });
   registerImageEditingHandlers(() => mainWindow, imageEditing);
 

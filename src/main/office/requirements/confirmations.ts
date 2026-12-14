@@ -18,6 +18,7 @@ import type {
   RequirementsTaskReport,
   VersionRelation,
 } from '../../../shared/office/requirements/types';
+import { confirmationFingerprint } from './merge';
 import { submitWithFiles } from './taskEntry';
 import { loadTask, saveTaskFiles, workspaceRoot } from './workspace';
 
@@ -62,12 +63,16 @@ export interface ResolveConfirmationResult {
  *  - confirm：以可信内部通道应用覆盖（manually_resolved），出队+决定记录+台账同 commit；
  *  - reject：出队+决定记录同 commit，开放冲突保留；
  *  - 同决定重复：幂等返回现状；相反决定：拒绝（首决定生效）。
+ *  - 审查 A：渲染层须回传 candidateRevision + fingerprint；主进程重读当前快照、按当前条款
+ *    重算指纹，任一不一致（含缺版本信息的旧客户端）返回「条款已更新，请重新核对」，不写决定。
  */
 export function resolveConfirmation(
   cwd: string,
   taskId: string,
   relationKey: string,
   decision: ConfirmationDecision,
+  candidateRevision?: number,
+  fingerprint?: string,
 ): ResolveConfirmationResult {
   if (decision !== ConfirmationDecision.Confirm && decision !== ConfirmationDecision.Reject) {
     throw new Error(`非法确认决定: ${String(decision)}`);
@@ -86,6 +91,28 @@ export function resolveConfirmation(
     throw new Error(`待确认关系不存在或已处理: ${relationKey}`);
   }
 
+  // 审查 A：版本化确认——候选版本与内容指纹必须匹配当前快照重算值。
+  // 旧客户端缺版本信息（candidateRevision 或 fingerprint 未回传）→ 要求刷新，不得退化为仅按 ID 确认。
+  if (candidateRevision === undefined || fingerprint === undefined) {
+    throw new Error('条款已更新，请重新核对（旧客户端缺少候选版本信息）');
+  }
+  if (entry.candidateRevision !== undefined && entry.candidateRevision !== candidateRevision) {
+    throw new Error('条款已更新，请重新核对（候选版本不匹配）');
+  }
+  const byId = new Map(files.requirements.map(r => [r.id, r]));
+  const prev = byId.get(entry.relation.supersedesRequirementId);
+  const next = byId.get(entry.relation.addendumRequirementId);
+  if (!prev || !next) {
+    throw new Error('条款已更新，请重新核对（关系指向的条款已不存在）');
+  }
+  const freshFingerprint = confirmationFingerprint(entry.relation, prev, next, {
+    documents: files.task.documents,
+    blocks: files.blocks,
+  });
+  if (fingerprint !== freshFingerprint) {
+    throw new Error('条款已更新，请重新核对（内容指纹不匹配）');
+  }
+
   files.pending = files.pending.filter(p => p.relationKey !== relationKey);
   files.decided = [...files.decided, { relationKey, decision, decidedAt: Date.now() }];
 
@@ -95,6 +122,11 @@ export function resolveConfirmation(
   }
   // 可信置位：唯一允许 userConfirmed=true 的路径（来源是渲染层用户点击，非模型）；
   // 关系生效与队列出队在同一次 submitWithFiles commit 内。
-  const result = submitWithFiles(files, [], [{ ...entry.relation, userConfirmed: true }]);
+  // 审查 A：确认时把当前条款指纹写入关系，下次提交重算不符则旧确认失效。
+  const result = submitWithFiles(files, [], [{
+    ...entry.relation,
+    userConfirmed: true,
+    confirmedFingerprint: freshFingerprint,
+  }]);
   return { decision, relationKey, report: result.report };
 }

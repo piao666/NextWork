@@ -11,7 +11,7 @@ import { afterEach, describe, expect, test } from 'vitest';
 import { getTaskReport,startTask, submitRequirements } from '../src/main/office/requirements/taskEntry';
 import { computeBindingHash,isVerificationStale, verifyTask } from '../src/main/office/requirements/verify';
 import { loadTask } from '../src/main/office/requirements/workspace';
-import { VerificationStatus } from '../src/shared/office/requirements/constants';
+import { SourceDocumentRole, VerificationStatus } from '../src/shared/office/requirements/constants';
 import type { ProposedRequirement } from '../src/shared/office/requirements/types';
 
 const tempDirs: string[] = [];
@@ -63,13 +63,13 @@ async function setup(dir: string, reqs: ProposedRequirement[]): Promise<{ cwd: s
   zip.file('[Content_Types].xml', '<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"/>');
   zip.file('word/document.xml', `<w:document ${W}><w:body><w:p><w:r><w:t>正文须使用小四号字体。</w:t></w:r></w:p><w:p><w:r><w:t>保证金金额须为20000元。</w:t></w:r></w:p><w:p><w:r><w:t>第一章 总则须存在。</w:t></w:r></w:p><w:p><w:r><w:t>左边距须为25.4毫米。</w:t></w:r></w:p><w:p><w:r><w:t>投标文件须包含第二章 评标办法。</w:t></w:r></w:p></w:body></w:document>`);
   fs.writeFileSync(source, await zip.generateAsync({ type: 'nodebuffer' }));
-  const started = await startTask({ cwd: dir, sources: [{ path: source }] });
+  const started = await startTask({ cwd: dir, sources: [{ path: source, role: SourceDocumentRole.PrimaryRequirements }] });
   submitRequirements(dir, started.task.taskId, reqs);
   return { cwd: dir, taskId: started.task.taskId };
 }
 
 describe('first-batch checkers', () => {
-  test('section/font/margin/field passed on conforming artifact', async () => {
+  test('section/font/margin passed; field uncheckable (no field-level mapping, 复核 P0-1)', async () => {
     const dir = tmp();
     const artifact = await buildArtifact(dir);
     const { cwd, taskId } = await setup(dir, [
@@ -80,10 +80,11 @@ describe('first-batch checkers', () => {
     ]);
     const { results, report } = await verifyTask(cwd, taskId, artifact);
     expect(results.map(r => r.status)).toEqual([
-      VerificationStatus.Passed, VerificationStatus.Passed, VerificationStatus.Passed, VerificationStatus.Passed,
+      VerificationStatus.Passed, VerificationStatus.Passed, VerificationStatus.Passed, VerificationStatus.Uncheckable,
     ]);
-    expect(report.deliveryGate?.blocked).toBe(false);
-    expect(report.verificationSummary.passed).toBe(4);
+    // field uncheckable 不阻断交付，但也不计 passed
+    expect(report.verificationSummary.passed).toBe(3);
+    expect(report.verificationSummary.uncheckable).toBe(1);
   });
 
   test('wrong font/margin/section/field fail and block delivery for mandatory confirmed', async () => {

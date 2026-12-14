@@ -47,6 +47,16 @@ function bond(id: string, blockId: string, quote: string, value: number): Propos
   } as ProposedRequirement;
 }
 
+/** 从当前 pending 快照取候选版本+指纹，模拟渲染层点击时回传版本化参数。 */
+function resolve(cwd: string, taskId: string, relationKey: string, decision: 'confirm' | 'reject') {
+  const entry = listPendingConfirmations(cwd).find(p => p.relationKey === relationKey);
+  if (!entry) {
+    // 无 pending 时按旧签名调用（用于测「已处理/相反决定」路径）
+    return resolveConfirmation(cwd, taskId, relationKey, decision);
+  }
+  return resolveConfirmation(cwd, taskId, relationKey, decision, entry.candidateRevision, entry.fingerprint);
+}
+
 async function setupWithPending(): Promise<{ cwd: string; taskId: string; relationKey: string }> {
   const cwd = makeTempCwd();
   const docx = await writeDocx(cwd);
@@ -92,7 +102,7 @@ describe('trusted confirmation channel', () => {
 
   test('user confirm applies supersession via trusted path', async () => {
     const { cwd, taskId, relationKey } = await setupWithPending();
-    const result = resolveConfirmation(cwd, taskId, relationKey, 'confirm');
+    const result = resolve(cwd, taskId, relationKey, 'confirm');
     expect(result.decision).toBe('confirm');
     expect(result.report!.conflicts.some(c => c.resolution === ConflictResolution.ManuallyResolved)).toBe(true);
     expect(result.report!.conflicts.some(c => c.resolution === ConflictResolution.Open)).toBe(false);
@@ -104,7 +114,7 @@ describe('trusted confirmation channel', () => {
 
   test('user reject keeps conflict and persists decision (no re-pending)', async () => {
     const { cwd, taskId, relationKey } = await setupWithPending();
-    const result = resolveConfirmation(cwd, taskId, relationKey, 'reject');
+    const result = resolve(cwd, taskId, relationKey, 'reject');
     expect(result.report).not.toBeNull();
     expect(result.report!.conflicts.some(c => c.resolution === ConflictResolution.Open)).toBe(true);
     expect(listPendingConfirmations(cwd)).toHaveLength(0);
@@ -124,8 +134,8 @@ describe('trusted confirmation channel', () => {
 
   test('invalid decision and unknown relation are rejected', async () => {
     const { cwd, taskId, relationKey } = await setupWithPending();
-    expect(() => resolveConfirmation(cwd, taskId, relationKey, 'maybe' as never)).toThrow(/非法确认决定/);
-    expect(() => resolveConfirmation(cwd, taskId, 'REQ-X→REQ-Y', 'confirm')).toThrow(/不存在或已处理/);
+    expect(() => resolve(cwd, taskId, relationKey, 'maybe' as never)).toThrow(/非法确认决定/);
+    expect(() => resolve(cwd, taskId, 'REQ-X→REQ-Y', 'confirm')).toThrow(/不存在或已处理/);
   });
 
   test('pending queue is isolated per task workspace', async () => {
@@ -140,17 +150,17 @@ describe('trusted confirmation channel', () => {
     const { report } = submitRequirements(cwd, taskId, []);
     // 两条保证金要求：引文含"须"/"现将"（无义务标记的补遗句 → needs_review 严格语义）
     expect(report.requirementStats.total).toBe(2);
-    resolveConfirmation(cwd, taskId, relationKey, 'confirm');
+    resolve(cwd, taskId, relationKey, 'confirm');
     const after = submitRequirements(cwd, taskId, []);
     expect(after.report.requirementStats.byStatus[ExtractionStatus.Conflicted]).toBe(0);
   });
 
   test('double resolve is rejected (decision is one-shot)', async () => {
     const { cwd, taskId, relationKey } = await setupWithPending();
-    resolveConfirmation(cwd, taskId, relationKey, 'reject');
-    expect(() => resolveConfirmation(cwd, taskId, relationKey, 'confirm')).toThrow(/相反决定/);
+    resolve(cwd, taskId, relationKey, 'reject');
+    expect(() => resolve(cwd, taskId, relationKey, 'confirm')).toThrow(/相反决定/);
     // 同决定重复点击幂等
-    const again = resolveConfirmation(cwd, taskId, relationKey, 'reject');
+    const again = resolve(cwd, taskId, relationKey, 'reject');
     expect(again.idempotent).toBe(true);
   });
 
@@ -163,14 +173,14 @@ describe('trusted confirmation channel', () => {
       mode: 'replace', confirmReplace: true, expectedVersion: ledgerVersion,
     });
     // replace 后指向已删除要求的候选已出队：确认请求被拒绝（不崩溃、不产生覆盖标记）
-    expect(() => resolveConfirmation(cwd, taskId, relationKey, 'confirm')).toThrow(/不存在或已处理/);
+    expect(() => resolve(cwd, taskId, relationKey, 'confirm')).toThrow(/不存在或已处理/);
     expect(listPendingConfirmations(cwd)).toHaveLength(0);
   });
 
   test('resolve with foreign cwd is rejected (task isolation)', async () => {
     const { cwd, taskId, relationKey } = await setupWithPending();
     const other = makeTempCwd();
-    expect(() => resolveConfirmation(other, taskId, relationKey, 'confirm')).toThrow();
+    expect(() => resolve(other, taskId, relationKey, 'confirm')).toThrow();
     expect(listPendingConfirmations(cwd)).toHaveLength(1); // 原队列不受影响
   });
 
@@ -187,7 +197,7 @@ describe('trusted confirmation channel', () => {
     const { cwd, taskId, relationKey } = await setupWithPending();
     const dir = path.join(cwd, '.office-requirements', taskId);
     const before = JSON.parse(fs.readFileSync(path.join(dir, 'current.json'), 'utf8')).storageVersion;
-    resolveConfirmation(cwd, taskId, relationKey, 'confirm');
+    resolve(cwd, taskId, relationKey, 'confirm');
     const after = JSON.parse(fs.readFileSync(path.join(dir, 'current.json'), 'utf8')).storageVersion;
     expect(after).toBe(before + 1); // 单 commit，非两次
     const vdir = path.join(dir, `v${after}`);

@@ -1471,7 +1471,7 @@ contextBridge.exposeInMainWorld('electron', {
   },
   officeRequirements: {
     listPendingConfirmations: (cwd: string) => ipcRenderer.invoke(RequirementsIpc.ListPendingConfirmations, cwd),
-    resolveConfirmation: (request: { cwd: string; taskId: string; relationKey: string; decision: ConfirmationDecision }) =>
+    resolveConfirmation: (request: { cwd: string; taskId: string; relationKey: string; decision: ConfirmationDecision; candidateRevision?: number; fingerprint?: string }) =>
       ipcRenderer.invoke(RequirementsIpc.ResolveConfirmation, request),
   },
   artifact: {

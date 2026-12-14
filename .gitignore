@@ -156,3 +156,6 @@ logs/
 
 # Phase reports are local-only evidence/guidance (user decision 2026-12-11); never commit
 /docs/121*-*.md
+
+# local workbuddy benchmark notes
+.workbuddy/

@@ -18,6 +18,7 @@ import path from 'path';
 import {
   ConfirmationDecision,
   EvidenceFormat,
+  ExtractionStatus,
   REQUIREMENTS_WORKSPACE_DIR,
   RequirementsErrorClass,
   RequirementsTaskStage,
@@ -37,7 +38,7 @@ import type {
   SourceDocument,
   TaskError,
 } from '../../../shared/office/requirements/types';
-import { mergeRequirements, type VersionRelation } from './merge';
+import { confirmationFingerprint, mergeRequirements, type VersionRelation } from './merge';
 import { parseDocxEvidence, parsePdfEvidence } from './parseAdapter';
 import { buildReport, resolveTaskStatus, TOOL_LIMITATIONS } from './report';
 import { validateProposedRequirement, validateRequirementIds } from './validate';
@@ -238,7 +239,10 @@ export async function startTask(request: RequirementsTaskRequest): Promise<Start
   task.documents = documents;
   task.errors = errors;
   task.status = resolveTaskStatus(documents, [], errors.length > 0);
-  const files: TaskWorkspaceFiles = { task, blocks, coverage, requirements: [], conflicts: [], relations: [], pending: [], decided: [], verification: [], report: null };
+  // 审查 C：startTask 的创建与解析结果持久化可检验的报告（修复 report:null 路径），
+  // 未提交任何要求时状态为 extracting，报告与台账引用同一提交版本。
+  const report = buildReport(task, coverage, [], [], TOOL_LIMITATIONS);
+  const files: TaskWorkspaceFiles = { task, blocks, coverage, requirements: [], conflicts: [], relations: [], pending: [], decided: [], verification: [], report };
   saveTaskFiles(files);
   return { task, blocks, coverage, reused: false };
 }
@@ -313,53 +317,103 @@ export function submitWithFiles(
 
   const accepted: Requirement[] = [];
   const rejected: SubmitRequirementsResult['rejected'] = [];
-  // 重试语义：validate/merge 阶段错误只反映本次提交；extract 缺口持续保留。
-  const errors: TaskError[] = task.errors.filter(
-    e => e.stage !== RequirementsTaskStage.Validate && e.stage !== RequirementsTaskStage.Merge,
-  );
+  // 审查 B + 复核 P0-2：validate 错误按 requirementId 持久化（未解决项），
+  // 本次成功更正（accepted 通过）才关闭该 ID 的旧错误；merge 错误每次反映当前状态。
+  const acceptedIds = new Set<string>();
   if (files.requirements.length > 0 || base.length > 0) task.retryCount += 1;
 
   for (const item of proposed) {
     const result = validateProposedRequirement(item, task.documents, blocks);
     if (result.errors.length > 0) {
+      // 审查 B：拒绝项记录错误后立即跳过 upsert，只有可受理项进入有效集合，
+      // 错误值/非法结构/明确数值矛盾不得覆盖既有有效台账。
       rejected.push({ requirementId: item.id, errors: result.errors });
-      errors.push(...result.errors);
+      continue;
     }
     accepted.push(result.requirement);
+    acceptedIds.add(item.id);
   }
+
+  // 审查 B（方案 §1.1.5）：全量替换遇任何硬错误不替换——台账、确认、回验保持原值。
+  if (mode === SubmitMode.Replace && rejected.length > 0) {
+    const currentReport = files.report ?? buildReport(task, coverage, files.requirements, files.conflicts, TOOL_LIMITATIONS);
+    return { report: currentReport, rejected, pendingConfirmations: files.pending };
+  }
+
+  // 复核 P0-2：空 replace（无独立清空意图）不替换——清空需独立确认，防误清空。
+  if (mode === SubmitMode.Replace && proposed.length === 0) {
+    const currentReport = files.report ?? buildReport(task, coverage, files.requirements, files.conflicts, TOOL_LIMITATIONS);
+    return { report: currentReport, rejected, pendingConfirmations: files.pending };
+  }
+
+  // 未解决 validate 错误（历史 + 本次新增），排除本次已成功更正的 ID；extract 缺口持续保留；merge 错误每次重建。
+  const priorValidateErrors = task.errors.filter(e =>
+    e.stage === RequirementsTaskStage.Validate && e.requirementId !== undefined && !acceptedIds.has(e.requirementId as string));
+  const newValidateErrors = rejected.flatMap(r => r.errors);
+  const errors: TaskError[] = [
+    ...task.errors.filter(e => e.stage !== RequirementsTaskStage.Validate && e.stage !== RequirementsTaskStage.Merge),
+    ...priorValidateErrors,
+    ...newValidateErrors,
+  ];
 
   // 按稳定 ID upsert
   const byId = new Map(base.map(r => [r.id, r]));
   for (const requirement of accepted) {
+    const existing = byId.get(requirement.id);
+    // 复核 P0-2：已 confirmed 的有效值不得被 needs_review 更新静默覆盖。
+    // 同 ID 已确认项遇到待复核修改时，保留「上次有效值」（暂停无缺口交付），新提议作候选差异。
+    if (existing && existing.extractionStatus === ExtractionStatus.Confirmed
+      && requirement.extractionStatus !== ExtractionStatus.Confirmed) {
+      continue;
+    }
     byId.set(requirement.id, requirement);
   }
   const combined = [...byId.values()];
 
   // 审查问题 4：已持久化关系 + 本次关系一起重新核验，派生字段全量重算；
   // 同对关系以最新提交为准；被拒绝/失效的关系不持久化。
+  // 复核 B-1：已持久化的无指纹旧关系保持缺指纹 → merge 判失效转待确认（不补签老指纹）。
+  // 本次内部可信通道（userConfirmed:true）新提交的无指纹关系，由主进程现场补算确认指纹（绑定当前条款）。
+  const byIdForFingerprint = new Map(combined.map(r => [r.id, r]));
   const relationByPair = new Map<string, VersionRelation>();
-  for (const relation of [...files.relations, ...relations]) {
+  for (const relation of files.relations) {
     relationByPair.set(`${relation.addendumRequirementId}→${relation.supersedesRequirementId}`, relation);
+  }
+  for (const relation of relations) {
+    let r = relation;
+    if (r.userConfirmed === true && r.confirmedFingerprint === undefined) {
+      const prev = byIdForFingerprint.get(r.supersedesRequirementId);
+      const next = byIdForFingerprint.get(r.addendumRequirementId);
+      if (prev && next) {
+        r = { ...r, confirmedFingerprint: confirmationFingerprint(r, prev, next, { documents: task.documents, blocks }) };
+      }
+    }
+    relationByPair.set(`${r.addendumRequirementId}→${r.supersedesRequirementId}`, r);
   }
   const { requirements, conflicts, rejectedRelations, acceptedRelations, pendingConfirmations } = mergeRequirements(
     combined,
     [...relationByPair.values()],
     { documents: task.documents, blocks },
   );
+  // 复核 P0-2：replace 遇关系拒绝（含不存在 ID/成环/缺依据）不替换旧集合。
+  if (mode === SubmitMode.Replace && rejectedRelations.length > 0) {
+    const currentReport = files.report ?? buildReport(task, coverage, files.requirements, files.conflicts, TOOL_LIMITATIONS);
+    return {
+      report: currentReport,
+      rejected: rejectedRelations.map(r => ({ requirementId: r.relation.addendumRequirementId, errors: [{
+        stage: RequirementsTaskStage.Merge,
+        errorClass: RequirementsErrorClass.SchemaInvalid,
+        message: `版本关系被拒绝：${r.reason}`,
+        retryable: false,
+      }] })),
+      pendingConfirmations: files.pending,
+    };
+  }
   for (const rejectedRelation of rejectedRelations) {
     errors.push({
       stage: RequirementsTaskStage.Merge,
       errorClass: RequirementsErrorClass.SchemaInvalid,
       message: `版本关系被拒绝：${rejectedRelation.reason}（${rejectedRelation.relation.addendumRequirementId} → ${rejectedRelation.relation.supersedesRequirementId}）`,
-      retryable: false,
-    });
-  }
-  // 依据可定位的关系：入待确认队列（产品界面），同时保留可见提示（不自动覆盖）
-  for (const pending of pendingConfirmations) {
-    errors.push({
-      stage: RequirementsTaskStage.Merge,
-      errorClass: RequirementsErrorClass.SchemaInvalid,
-      message: `依据可定位但覆盖关系待可信用户确认；双方保留待复核，已加入界面确认队列（${pending.relation.addendumRequirementId} → ${pending.relation.supersedesRequirementId}）`,
       retryable: false,
     });
   }
@@ -376,7 +430,22 @@ export function submitWithFiles(
   const kept = files.pending.filter(p =>
     !acceptedKeys.has(p.relationKey) && !rejectedKeys.has(p.relationKey)
     && liveIds.has(p.relation.addendumRequirementId) && liveIds.has(p.relation.supersedesRequirementId));
+  // 审查 A：保留旧待确认候选时，按当前条款重算内容指纹；实质变化则递增候选版本并更新引文，
+  // 否则候选项仍指向旧值。无关变更不改候选版本（指纹不变）。
+  const byIdCurrent = new Map(requirements.map(r => [r.id, r]));
+  for (const p of kept) {
+    const prev = byIdCurrent.get(p.relation.supersedesRequirementId);
+    const next = byIdCurrent.get(p.relation.addendumRequirementId);
+    if (!prev || !next) continue;
+    const fresh = confirmationFingerprint(p.relation, prev, next, { documents: task.documents, blocks });
+    if (p.fingerprint !== undefined && p.candidateRevision !== undefined && p.fingerprint === fresh) continue;
+    p.fingerprint = fresh;
+    p.candidateRevision = (p.candidateRevision ?? 0) + 1;
+    p.supersededQuote = prev.source.quote;
+    p.addendumQuote = next.source.quote;
+  }
   const keptKeys = new Set(kept.map(p => p.relationKey));
+  const newlyEnqueued: string[] = [];
   for (const candidate of pendingConfirmations) {
     const key = relationKeyOf(candidate.relation);
     if (rejectedKeys.has(key) || acceptedKeys.has(key) || keptKeys.has(key)) continue;
@@ -387,10 +456,25 @@ export function submitWithFiles(
       supersededQuote: candidate.supersededQuote,
       addendumQuote: candidate.addendumQuote,
       createdAt: Date.now(),
+      candidateRevision: 1,
+      fingerprint: candidate.fingerprint,
     });
     keptKeys.add(key);
+    newlyEnqueued.push(key);
   }
   files.pending = kept;
+
+  // 复核 B-3：入队提示从最终队列生成，只反映本次实际新入队的候选；
+  // 被拒绝键抑制、已存在键跳过的候选不产生「已加入队列」提示。
+  for (const key of newlyEnqueued) {
+    errors.push({
+      stage: RequirementsTaskStage.Merge,
+      errorClass: RequirementsErrorClass.SchemaInvalid,
+      message: `依据可定位但覆盖关系待可信用户确认；双方保留待复核，已加入界面确认队列（${key}）`,
+      retryable: false,
+    });
+  }
+  task.errors = errors;
 
   // 审查修复三轮 1：保存前校验任务版本，防并发覆盖
   const freshCheck = loadTask(path.dirname(path.dirname(task.workspacePath)), task.taskId);

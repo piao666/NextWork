@@ -7,7 +7,7 @@ import os from 'os';
 import path from 'path';
 import { afterEach, describe, expect, test } from 'vitest';
 
-import { ExtractionStatus, RequirementsTaskStatus } from '../../../shared/office/requirements/constants';
+import { ExtractionStatus, RequirementsTaskStatus, SourceDocumentRole } from '../../../shared/office/requirements/constants';
 import { getTaskReport, startTask, submitRequirements } from './taskEntry';
 
 const tempDirs: string[] = [];
@@ -24,7 +24,7 @@ describe('stale ledger migration', () => {
     zip.file('word/document.xml', '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>正文须使用小四号字体。</w:t></w:r></w:p></w:body></w:document>');
     const docx = path.join(cwd, 't.docx');
     fs.writeFileSync(docx, await zip.generateAsync({ type: 'nodebuffer' }));
-    const started = await startTask({ cwd, sources: [{ path: docx }] });
+    const started = await startTask({ cwd, sources: [{ path: docx, role: SourceDocumentRole.PrimaryRequirements }] });
     submitRequirements(cwd, started.task.taskId, [{
       id: 'REQ-OLD', category: 'format', subject: 'body.font_size', operator: 'equals',
       value: '小四', strength: 'mandatory', origin: 'explicit_text',
@@ -53,8 +53,8 @@ describe('stale ledger migration', () => {
     // 旧报告作废，连续两次读取一致
     expect(fs.existsSync(path.join(dir, 'report.json'))).toBe(false);
     const secondRead = getTaskReport(cwd, started.task.taskId)!;
-    expect(secondRead.task.schemaVersion).toBe(4);
-    expect(report.task.schemaVersion).toBe(4);
+    expect(secondRead.task.schemaVersion).toBe(5);
+    expect(report.task.schemaVersion).toBe(5);
     expect(report.task.status).toBe(RequirementsTaskStatus.Partial);
     expect(report.requirementStats.byStatus[ExtractionStatus.Confirmed]).toBe(1);
     expect(report.task.errors.some(e => e.retryable && e.message.includes('台账版本过旧'))).toBe(true);

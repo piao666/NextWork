@@ -83,7 +83,10 @@ function nodeAttr(node: OrderedNode, name: string): string | undefined {
   return node[':@']?.[`@_${name}`];
 }
 
-/** 收集子树内全部 t 文本（任意深度，含嵌套结构）。 */
+/** 收集子树内全部可见文本（任意深度，含嵌套结构）。
+ * 审查 D + 复核 P0-4：跳过删除修订文本（delText）、域指令（instrText）、移出修订（moveFrom）
+ * ——均为历史/指令/移出内容，不得作为当前视图的可引用证据；
+ * AlternateContent 只取一个可支持分支（Choice 优先），不把相同内容拼两份。 */
 function collectText(nodes: OrderedNode[]): string {
   let out = '';
   for (const node of nodes) {
@@ -92,6 +95,15 @@ function collectText(nodes: OrderedNode[]): string {
       out += String(node['#text'] ?? '');
     } else if (tag === 't') {
       out += collectText(nodeChildren(node));
+    } else if (tag === 'delText' || tag === 'instrText' || tag === 'moveFrom') {
+      // 删除修订文本 / 域指令 / 移出修订：不进当前视图
+      continue;
+    } else if (tag === 'AlternateContent') {
+      // 兼容分支：只取 Choice，无 Choice 才取 Fallback，避免重复内容
+      const children = nodeChildren(node);
+      const choice = children.find(c => nodeTag(c) === 'Choice');
+      const fallback = children.find(c => nodeTag(c) === 'Fallback');
+      out += collectText(nodeChildren(choice ?? fallback ?? node));
     } else {
       out += collectText(nodeChildren(node));
     }
@@ -200,6 +212,57 @@ function scanContentCarriers(nodes: OrderedNode[], unreadFound: Set<string>, deg
     else if (CARRIERS_RENDER_DEPENDENT.has(tag)) degradedFound.add(tag);
     if (tag !== '#text') scanContentCarriers(nodeChildren(node), unreadFound, degradedFound);
   }
+}
+
+/** 复核 P0-4：收集正文实际引用的脚注/尾注 ID（按部件）。 */
+function extractNoteRefIds(nodes: OrderedNode[], kind: 'footnoteReference' | 'endnoteReference'): Set<string> {
+  const ids = new Set<string>();
+  const walk = (list: OrderedNode[]): void => {
+    for (const node of list) {
+      const tag = nodeTag(node);
+      if (tag === kind) {
+        const id = nodeAttr(node, 'id');
+        if (id !== undefined) ids.add(id);
+      } else if (tag !== '#text') {
+        walk(nodeChildren(node));
+      }
+    }
+  };
+  walk(nodes);
+  return ids;
+}
+
+/** 复核 P0-4：全树扫描登记删除修订（del/delText）、移出修订（moveFrom）、插入修订（ins）、域代码（fldChar/instrText）、图像（drawing/pict/v:imagedata）与脚注引用（footnoteReference/endnoteReference）。 */
+interface RevisionScanResult {
+  hasDeletions: boolean;
+  hasMoveFrom: boolean;
+  hasInsertions: boolean;
+  hasFieldCodes: boolean;
+  hasImages: boolean;
+  hasFootnoteRefs: boolean;
+  hasEndnoteRefs: boolean;
+}
+
+function scanRevisionsAndCarriers(nodes: OrderedNode[]): RevisionScanResult {
+  const out: RevisionScanResult = {
+    hasDeletions: false, hasMoveFrom: false, hasInsertions: false, hasFieldCodes: false, hasImages: false,
+    hasFootnoteRefs: false, hasEndnoteRefs: false,
+  };
+  const walk = (list: OrderedNode[]): void => {
+    for (const node of list) {
+      const tag = nodeTag(node);
+      if (tag === 'del' || tag === 'delText') out.hasDeletions = true;
+      else if (tag === 'moveFrom') out.hasMoveFrom = true;
+      else if (tag === 'ins') out.hasInsertions = true;
+      else if (tag === 'instrText' || tag === 'fldChar' || tag === 'fldSimple') out.hasFieldCodes = true;
+      else if (tag === 'drawing' || tag === 'pict' || tag === 'v:imagedata') out.hasImages = true;
+      else if (tag === 'footnoteReference') out.hasFootnoteRefs = true;
+      else if (tag === 'endnoteReference') out.hasEndnoteRefs = true;
+      if (tag !== '#text') walk(nodeChildren(node));
+    }
+  };
+  walk(nodes);
+  return out;
 }
 
 /** 未识别但可能含文本的结构：显式登记，不静默丢内容。 */
@@ -401,8 +464,83 @@ export async function parseDocxEvidence(
     });
   }
 
+  // 审查 D：修订/图像/域/脚注引用扫描。存在删除修订、图像或脚注引用即不能判 parsed
+  //（删除文本被排除出当前视图、图像未识别、脚注内容在独立部件），一律 partial + 具名缺口。
+  const revision = scanRevisionsAndCarriers(parsed);
+
+  // 脚注/尾注：按正文实际引用的 ID 读取真实内容（复核 P0-4：孤儿脚注/ID 不匹配不产出可引用块）。
+  const footnoteRefIds = extractNoteRefIds(parsed, 'footnoteReference');
+  const endnoteRefIds = extractNoteRefIds(parsed, 'endnoteReference');
+  for (const entry of entries) {
+    const fnMatch = /^word\/(footnotes|endnotes)\.xml$/.exec(entry);
+    if (!fnMatch) continue;
+    const partXml = await zip.file(entry)!.async('string');
+    if (XMLValidator.validate(partXml) !== true) {
+      state.unreadCarriers.add(`${fnMatch[1]}(非良构，解析失败)`);
+      continue;
+    }
+    const fnParsed = xmlParser.parse(partXml) as OrderedNode[];
+    scanContentCarriers(fnParsed, state.unreadCarriers, state.degradedCarriers);
+    const partKind = fnMatch[1];
+    const expectedRefs = partKind === 'footnotes' ? footnoteRefIds : endnoteRefIds;
+    // 顶层是 <w:footnotes>/<w:endnotes> 元素，footnote/endnote 节点嵌套其下，递归收集。
+    const collectNotes = (nodes: OrderedNode[]): void => {
+      for (const node of nodes) {
+        const tag = nodeTag(node);
+        if (tag === 'footnote' || tag === 'endnote') {
+          const fnId = nodeAttr(node, 'id');
+          // 分隔符/续分隔符无 id 或为 -1/0，跳过
+          if (fnId === undefined || fnId === '-1' || fnId === '0') continue;
+          // 仅当正文实际引用了该 ID 才产出块；否则是孤儿脚注，不产出可引用证据。
+          if (!expectedRefs.has(fnId)) continue;
+          const text = collectText(nodeChildren(node));
+          if (text.trim()) {
+            state.blocks.push({
+              sourceId: '',
+              blockId: `${partKind}-${fnId}`,
+              order: state.blocks.length,
+              type: SourceBlockType.Paragraph,
+              text,
+              sectionPath: [partKind],
+              anchor: { kind: BlockAnchorKind.Docx, bodyIndex: -1, part: `${partKind}@${fnId}` },
+              parseMethod: ParseMethod.Native,
+            });
+          }
+        } else if (tag !== '#text') {
+          collectNotes(nodeChildren(node));
+        }
+      }
+    };
+    collectNotes(fnParsed);
+    // 正文引用但部件缺失该 ID → 报具体缺口
+    for (const refId of expectedRefs) {
+      const exists = (() => {
+        const walk = (list: OrderedNode[]): boolean => {
+          for (const node of list) {
+            const t = nodeTag(node);
+            if ((t === 'footnote' || t === 'endnote') && nodeAttr(node, 'id') === refId) return true;
+            if (t !== '#text' && walk(nodeChildren(node))) return true;
+          }
+          return false;
+        };
+        return walk(fnParsed);
+      })();
+      if (!exists) {
+        state.unreadCarriers.add(`${partKind}@${refId}(正文引用但部件缺失该脚注)`);
+      }
+    }
+  }
+
   const unreadList = [...state.unreadCarriers];
   const degradedList = [...state.degradedCarriers];
+  if (revision.hasDeletions) degradedList.push('del/删除修订（历史视图，当前视图已排除删除文本）');
+  if (revision.hasMoveFrom) degradedList.push('moveFrom/移出修订（历史视图，当前视图已排除移出文本）');
+  // ins（插入修订）在当前视图可见，不降级；仅存在未决删除修订时正文才需转人工确认。
+  if (revision.hasFieldCodes) degradedList.push('fldChar/域代码（指令文本不作为证据）');
+  if (revision.hasImages) unreadList.push('drawing/图像（正文图片未识别，内容缺失）');
+  if (revision.hasFootnoteRefs) degradedList.push('footnoteReference/脚注引用（内容见 footnotes 部件）');
+  if (revision.hasEndnoteRefs) degradedList.push('endnoteReference/尾注引用（内容见 endnotes 部件）');
+
   const partial = unreadList.length > 0 || degradedList.length > 0;
   const reasons: string[] = [];
   if (unreadList.length > 0) reasons.push(`未读取内容载体：${unreadList.join('、')}（内容缺失，未读到不等于不存在）`);

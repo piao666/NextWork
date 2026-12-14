@@ -90,6 +90,12 @@ export function buildReport(
       needsReview.push({ reason: error.message });
     }
   }
+  // 审查 B：被拒绝的要求更新（validate 阶段错误）列为未解决问题，报告中可见
+  for (const error of task.errors) {
+    if (error.stage === RequirementsTaskStage.Validate) {
+      needsReview.push({ requirementId: error.requirementId, reason: `要求更新被拒绝（未解决）：${error.message}` });
+    }
+  }
 
   const verificationSummary = {
     checked: 0, passed: 0, failed: 0, needsReview: 0, uncheckable: 0, notApplicable: 0, notChecked: 0,
@@ -167,14 +173,18 @@ export function buildReport(
   };
 }
 
-/** 任务终态：有缺口（失败/截断/缺失附件/未确认）→ partial，不折算 completed。 */
+/** 任务终态：有缺口（失败/截断/缺失附件/未确认）→ partial；尚未提交任何要求 → extracting，不折算 completed。 */
 export function resolveTaskStatus(
   documents: SourceDocument[],
   requirements: Requirement[],
   hasErrors: boolean,
 ): RequirementsTaskReport['task']['status'] {
-  const gap = hasErrors
-    || documents.some(d => d.referencedButMissing || d.readFailureReason)
-    || requirements.some(r => r.extractionStatus !== ExtractionStatus.Confirmed);
-  return gap ? RequirementsTaskStatus.Partial : RequirementsTaskStatus.Completed;
+  const readGap = hasErrors
+    || documents.some(d => d.referencedButMissing || d.readFailureReason);
+  if (readGap) return RequirementsTaskStatus.Partial;
+  // 审查 C：解析完成 ≠ 提取完成。零条要求须区分「未开始提取」与「已审阅且确认零项」；
+  // 后者需显式收尾依据（finalize），当前无此动作时不得报 completed。
+  if (requirements.length === 0) return RequirementsTaskStatus.Extracting;
+  const hasUnconfirmed = requirements.some(r => r.extractionStatus !== ExtractionStatus.Confirmed);
+  return hasUnconfirmed ? RequirementsTaskStatus.Partial : RequirementsTaskStatus.Completed;
 }

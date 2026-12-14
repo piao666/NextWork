@@ -22,6 +22,7 @@ vi.mock('../src/main/office/requirements/parseAdapter', async (importOriginal) =
 import { startTask, submitRequirements } from '../src/main/office/requirements/taskEntry';
 import { verifyTask } from '../src/main/office/requirements/verify';
 import { loadTask } from '../src/main/office/requirements/workspace';
+import { SourceDocumentRole } from '../src/shared/office/requirements/constants';
 import type { ProposedRequirement } from '../src/shared/office/requirements/types';
 
 const tempDirs: string[] = [];
@@ -53,7 +54,7 @@ describe('verify/submit concurrency (deterministic gate)', () => {
     tempDirs.push(dir);
     const artifact = await writeDocx(dir, 'artifact.docx', para(run('正文十二磅。', 24)) + '<w:sectPr><w:pgMar w:top="1440" w:bottom="1440" w:left="1440" w:right="1440" w:header="720" w:footer="720" w:gutter="0"/></w:sectPr>');
     const source = await writeDocx(dir, 'source.docx', SOURCE);
-    const started = await startTask({ cwd: dir, sources: [{ path: source }] });
+    const started = await startTask({ cwd: dir, sources: [{ path: source, role: SourceDocumentRole.PrimaryRequirements }] });
     submitRequirements(dir, started.task.taskId, [req('R-FONT', 'body.font_size', 12, 'b-0', '正文须使用小四号字体')]);
     // 打开解析门：回验加载快照后停在解析处
     parseGate.promise = new Promise<void>(r => { parseGate.resolve = r; });
@@ -80,7 +81,7 @@ describe('round4: reject interleaving and artifact swap during parse', () => {
     tempDirs.push(dir);
     const sourceBody = SOURCE + para(run('投标保证金须为贰万元整。')) + para(run('现将投标保证金修改为人民币叁万元整。'));
     const source = await writeDocx(dir, 'source.docx', sourceBody);
-    const started = await startTask({ cwd: dir, sources: [{ path: source }] });
+    const started = await startTask({ cwd: dir, sources: [{ path: source, role: SourceDocumentRole.PrimaryRequirements }] });
     submitRequirements(dir, started.task.taskId, [
       req('R-OLD', 'field.bond', '20000', 'b-2', '投标保证金须为贰万元整'),
       req('R-NEW', 'field.bond', '30000', 'b-3', '现将投标保证金修改为人民币叁万元整'),
@@ -98,7 +99,7 @@ describe('round4: reject interleaving and artifact swap during parse', () => {
     const { resolveConfirmation, listPendingConfirmations } = await import('../src/main/office/requirements/confirmations');
     const pending = listPendingConfirmations(dir);
     expect(pending).toHaveLength(1);
-    resolveConfirmation(dir, started.task.taskId, pending[0].relationKey, 'reject');
+    resolveConfirmation(dir, started.task.taskId, pending[0].relationKey, 'reject', pending[0].candidateRevision, pending[0].fingerprint);
     parseGate.resolve!();
     const first = await verifyPromise;
     expect(first.retryRequired).toBe(true);
@@ -113,7 +114,7 @@ describe('round4: reject interleaving and artifact swap during parse', () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'conc4b-'));
     tempDirs.push(dir);
     const source = await writeDocx(dir, 'source.docx', SOURCE);
-    const started = await startTask({ cwd: dir, sources: [{ path: source }] });
+    const started = await startTask({ cwd: dir, sources: [{ path: source, role: SourceDocumentRole.PrimaryRequirements }] });
     submitRequirements(dir, started.task.taskId, [req('R-FONT', 'body.font_size', 12, 'b-0', '正文须使用小四号字体')]);
     const artifact = await writeDocx(dir, 'artifact.docx', para(run('正文十二磅。', 24)) + '<w:sectPr><w:pgMar w:top="1440" w:bottom="1440" w:left="1440" w:right="1440" w:header="720" w:footer="720" w:gutter="0"/></w:sectPr>');
     parseGate.promise = new Promise<void>(r => { parseGate.resolve = r; });
@@ -135,7 +136,7 @@ test('retry reports the last committed parse gap as historical', async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'retry-history-'));
   tempDirs.push(dir);
   const source = await writeDocx(dir, 'source.docx', SOURCE);
-  const started = await startTask({ cwd: dir, sources: [{ path: source }] });
+  const started = await startTask({ cwd: dir, sources: [{ path: source, role: SourceDocumentRole.PrimaryRequirements }] });
   const taskId = started.task.taskId;
   submitRequirements(dir, taskId, [req('R-FONT', 'body.font_size', 12, 'b-0', '正文须使用小四号字体')]);
   const artifact = await writeDocx(dir, 'artifact.docx', para(run('正文', 24)) + '<w:altChunk w:id="chunk"/><w:sectPr/>');
