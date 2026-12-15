@@ -11,8 +11,10 @@ import { afterEach, describe, expect, test } from 'vitest';
 
 import { ExtractionStatus, SourceDocumentRole } from '../../../shared/office/requirements/constants';
 import type { ProposedRequirement } from '../../../shared/office/requirements/types';
+import { listPendingConfirmations, resolveConfirmation } from './confirmations';
 import { startTask, submitRequirements } from './taskEntry';
 import { verifyTask } from './verify';
+import { loadTask, saveTaskFiles } from './workspace';
 
 const tempDirs: string[] = [];
 function makeTempCwd(): string {
@@ -194,9 +196,18 @@ describe('P0-2 提交事务（复核 probe rejectAndEmpty/brokenRelation/unverif
     // 提交「随意填写」（字符串，无法数值确认 → needs_review）
     const { report } = submitRequirements(cwd, started.task.taskId, [item('old', '投标保证金必须为2万元。', '随意填写', 0, { unit: '元' })]);
     const stored = snap(cwd, started.task.taskId);
+    const files = loadTask(cwd, started.task.taskId)!;
     // 最后有效值 20000 保留；needs_review 更新不作为唯一有效集合
     expect(report.requirementStats.byStatus[ExtractionStatus.Confirmed]).toBeGreaterThanOrEqual(1);
     expect(stored.some(r => r.id === 'old' && r.value === 20000)).toBe(true);
+    // 复核补强：待复核差异与最后有效值同时持久化，错误记录不清空，任务不回 completed。
+    expect(files.task.reviewUpdates?.some(r => r.id === 'old' && r.value === '随意填写')).toBe(true);
+    expect(files.task.status).not.toBe('completed');
+    // 空批也不得销掉待复核差异或把任务转为完成
+    const empty = submitRequirements(cwd, started.task.taskId, []);
+    const after = loadTask(cwd, started.task.taskId)!;
+    expect(after.task.reviewUpdates?.some(r => r.id === 'old')).toBe(true);
+    expect(empty.report.task.status).not.toBe('completed');
   });
 
   test('replace 遇关系拒绝不替换旧集合', async () => {
@@ -373,7 +384,6 @@ describe('B 跨版本风险（复核 probe freshButWrongEvidence/reusedRevision/
     const rel = { addendumRequirementId: 'new', supersedesRequirementId: 'old', basis: '补遗调整', evidence: r2.source };
     const { pendingConfirmations } = submitRequirements(cwd, started.task.taskId, [r1, r2], [rel]);
     // 确认 3 万
-    const { listPendingConfirmations, resolveConfirmation } = await import('./confirmations');
     const card = pendingConfirmations[0];
     resolveConfirmation(cwd, started.task.taskId, card.relationKey, 'confirm', card.candidateRevision, card.fingerprint);
     // 同 ID 改成 9 万（不带新依据）
@@ -384,6 +394,11 @@ describe('B 跨版本风险（复核 probe freshButWrongEvidence/reusedRevision/
     expect(pending).toBeDefined();
     // 证据不匹配新值 → 置空，不得用旧 3 万引文确认 9 万
     expect(pending!.relation.evidence?.quote).not.toBe('投标保证金必须为3万元。');
+    // 复核补强：缺证候选的点击须被拒绝（补证前不得确认），且 9 万不得成为唯一现行值。
+    expect(() => resolveConfirmation(cwd, started.task.taskId, pending!.relationKey, 'confirm', pending!.candidateRevision, pending!.fingerprint))
+      .toThrow(/补证/);
+    const active = loadTask(cwd, started.task.taskId)!.requirements.filter(r => !r.supersededBy);
+    expect(active.some(r => r.value === 90000 && r.extractionStatus === ExtractionStatus.Confirmed)).toBe(false);
   });
 
   test('拒绝后带新依据重提，入队提示与实际队列一致（不得报已入队却队列空）', async () => {
@@ -394,7 +409,6 @@ describe('B 跨版本风险（复核 probe freshButWrongEvidence/reusedRevision/
     const r2 = item('new', '投标保证金必须为3万元。', 30000, 1, { unit: '元' });
     const rel = { addendumRequirementId: 'new', supersedesRequirementId: 'old', basis: '补遗', evidence: r2.source };
     const { pendingConfirmations } = submitRequirements(cwd, started.task.taskId, [r1, r2], [rel]);
-    const { listPendingConfirmations, resolveConfirmation } = await import('./confirmations');
     const card = pendingConfirmations[0];
     resolveConfirmation(cwd, started.task.taskId, card.relationKey, 'reject', card.candidateRevision, card.fingerprint);
     // 带新依据提交 9 万
@@ -406,5 +420,91 @@ describe('B 跨版本风险（复核 probe freshButWrongEvidence/reusedRevision/
     const hasEnqueueHint = report.task.errors.some(e => e.message.includes('已加入界面确认队列'));
     // 入队提示与实际队列一致
     expect(hasEnqueueHint).toBe(pending.length > 0);
+  });
+});
+
+describe('复核包补充键（HEAD 收敛后锁定）', () => {
+  test('省略单位时按引文推导：2 厘米源，113 twips 判 failed、1134 判 passed', async () => {
+    const cwd = makeTempCwd();
+    const src = await writeDocx(cwd, par('页边距必须为2厘米。'));
+    const started = await startTask({ cwd, sources: [{ path: src, role: SourceDocumentRole.PrimaryRequirements }] });
+    const submitted = submitRequirements(cwd, started.task.taskId, [
+      item('r0', '页边距必须为2厘米。', 2, 0, { subject: 'page.margins.left' }),
+    ]);
+    // 省略 unit 仍应按引文归一到 2 厘米（20mm）
+    expect(submitted.report.requirementStats.mandatoryConfirmed).toBe(1);
+    const artifact = async (twips: number) => {
+      const zip = new JSZip();
+      zip.file('word/document.xml',
+        `<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>${par('正文')}<w:sectPr><w:pgMar w:left="${twips}"/></w:sectPr></w:body></w:document>`);
+      const f = path.join(cwd, `out-${twips}.docx`);
+      fs.writeFileSync(f, await zip.generateAsync({ type: 'nodebuffer' }));
+      return f;
+    };
+    expect((await verifyTask(cwd, started.task.taskId, await artifact(113))).results[0].status).toBe('failed');
+    expect((await verifyTask(cwd, started.task.taskId, await artifact(1134))).results[0].status).toBe('passed');
+  });
+
+  test('引文单位与提交单位跨量级（万元 vs 元）同量纲可比，不误判单位不符', async () => {
+    const cwd = makeTempCwd();
+    const src = await writeDocx(cwd, par('金额必须至少3万元。') + par('金额必须最多20000元。'));
+    const started = await startTask({ cwd, sources: [{ path: src, role: SourceDocumentRole.PrimaryRequirements }] });
+    const { report, rejected } = submitRequirements(cwd, started.task.taskId, [
+      item('r0', '金额必须至少3万元。', 3, 0, { operator: 'gte', unit: '万元' }),
+      item('r1', '金额必须最多20000元。', '20000', 1, { operator: 'lte', unit: '元' }),
+    ]);
+    // 3 万元 = 30000 > 20000，区间为空 → 必须冲突（而不是因单位写法被拒或误判兼容）
+    expect(rejected).toHaveLength(0);
+    expect(report.conflicts.filter(c => c.resolution === 'open')).toHaveLength(1);
+    expect(report.requirementStats.mandatoryConfirmed).toBe(0);
+  });
+
+  test('候选代次不可重用：旧卡片在候选重建后点击被拒', async () => {
+    const cwd = makeTempCwd();
+    const src = await writeDocx(cwd, [par('投标保证金必须为2万元。'), par('投标保证金必须为3万元。')].join(''));
+    const started = await startTask({ cwd, sources: [{ path: src, role: SourceDocumentRole.PrimaryRequirements }] });
+    const id = started.task.taskId;
+    const r1 = item('old', '投标保证金必须为2万元。', 20000, 0, { unit: '元' });
+    const r2 = item('new', '投标保证金必须为3万元。', 30000, 1, { unit: '元' });
+    const rel = { addendumRequirementId: 'new', supersedesRequirementId: 'old', basis: '补遗调整', evidence: r2.source };
+    const card = submitRequirements(cwd, id, [r1, r2], [rel]).pendingConfirmations[0];
+    // 全量替换清空候选，再重新提交同一关系 → 内容指纹可能相同，但候选代次必须前进
+    submitRequirements(cwd, id, [r1], [], {
+      mode: 'replace', confirmReplace: true, expectedVersion: loadTask(cwd, id)!.task.ledgerVersion,
+    });
+    submitRequirements(cwd, id, [r2], [rel]);
+    const fresh = listPendingConfirmations(cwd).find(p => p.relationKey === 'new→old');
+    expect(fresh).toBeDefined();
+    expect(fresh!.candidateRevision).toBeGreaterThan(card.candidateRevision!);
+    // 旧卡片必须被拒绝，关系不得因此生效
+    expect(() => resolveConfirmation(cwd, id, card.relationKey, 'confirm', card.candidateRevision, card.fingerprint))
+      .toThrow(/版本/);
+    expect(loadTask(cwd, id)!.requirements.find(r => r.id === 'old')?.supersededBy).toBeUndefined();
+  });
+
+  test('旧快照的已删除文本不随迁移复活为 confirmed', async () => {
+    const cwd = makeTempCwd();
+    const old = '必须提交原件。';
+    const src = await writeDocx(cwd,
+      '<w:p><w:del w:id="1"><w:r><w:delText>' + old + '</w:delText></w:r></w:del><w:r><w:t>可以提交复印件。</w:t></w:r></w:p>');
+    const started = await startTask({ cwd, sources: [{ path: src, role: SourceDocumentRole.PrimaryRequirements }] });
+    // 模拟旧版快照：块文本是拼合的删除+现行文本，要求“原件”已确认
+    const files = loadTask(cwd, started.task.taskId)!;
+    files.task.schemaVersion = 4;
+    files.task.docxEvidenceVersion = undefined;
+    files.blocks[0].text = old + '可以提交复印件。';
+    files.requirements = [{
+      ...item('old', old, '原件', 0, { subject: 'materials' }),
+      sourceVerified: true, contentChecks: [], extractionStatus: ExtractionStatus.Confirmed,
+      verification: { method: 'manual_review', status: 'not_checked' },
+    } as never];
+    saveTaskFiles(files);
+    const migrated = loadTask(cwd, started.task.taskId)!;
+    // 原件文本已不在现行视图，不得保持 confirmed
+    expect(migrated.blocks.map(b => b.text)).toEqual(['可以提交复印件。']);
+    expect(migrated.requirements[0].extractionStatus).not.toBe(ExtractionStatus.Confirmed);
+    // 空提交不得清除迁移提示把任务转为完成
+    const empty = submitRequirements(cwd, started.task.taskId, []);
+    expect(empty.report.task.status).not.toBe('completed');
   });
 });

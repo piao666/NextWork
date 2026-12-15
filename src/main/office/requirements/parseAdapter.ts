@@ -91,9 +91,11 @@ function selectCurrentView(nodes: OrderedNode[]): void {
     const tag = nodeTag(node);
     if (tag === '#text') continue;
     const children = nodeChildren(node);
-    const props = tag === 'tr' && findChild(children, 'trPr');
+    // 行删除（trPr/del）与单元格删除（tcPr/cellDel）同属删除修订，一律不进现行视图。
+    const rowDeleted = tag === 'tr' && !!findChild(nodeChildren(findChild(children, 'trPr') ?? {}), 'del');
+    const cellDeleted = tag === 'tc' && !!findChild(nodeChildren(findChild(children, 'tcPr') ?? {}), 'cellDel');
     if (tag === 'del' || tag === 'moveFrom' || tag === 'delText' || tag === 'instrText'
-      || (props && findChild(nodeChildren(props), 'del'))) {
+      || rowDeleted || cellDeleted) {
       node[tag] = [];
       continue;
     }

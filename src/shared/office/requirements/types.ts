@@ -194,6 +194,8 @@ export interface RequirementsTask {
   docxEvidenceVersion?: number;
   /** 未解决修改单独保存，不能覆盖最后一次已核验的值。 */
   reviewUpdates?: Requirement[];
+  /** 迁移时存在的旧要求 ID；全部按当前语义重新提交确认（或显式全量替换）后才清除迁移提示。 */
+  migrationPendingIds?: string[];
   /** 单调递增，候选出队或重建后仍保留。 */
   lastCandidateRevision?: number;
   status: RequirementsTaskStatus;

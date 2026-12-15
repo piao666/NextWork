@@ -314,9 +314,27 @@ function migrateAndRevalidate(files: TaskWorkspaceFiles): TaskWorkspaceFiles {
   };
   const rebuild = task.docxEvidenceVersion !== DOCX_EVIDENCE_VERSION || task.schemaVersion < REQUIREMENTS_SCHEMA_VERSION;
   if (!rebuild && fs.existsSync(path.join(task.workspacePath, 'current.json'))) {
+    // 旧版本迁移过的快照可能仍带旧的 SchemaInvalid 迁移提示；补齐独立标记，
+    // 否则无关成功提交仍会把它清掉（复核：迁移问题单独保存）。
+    let legacyTouched = false;
+    if (!task.migrationPendingIds && task.errors.some(e => e.errorClass === RequirementsErrorClass.SchemaInvalid
+      && e.message.includes('台账版本过旧'))) {
+      // 保守：与首次迁移一致，要求全部旧要求按当前语义重新提交确认。
+      task.migrationPendingIds = files.requirements.map(r => r.id);
+      task.errors = task.errors.map(e => (e.errorClass === RequirementsErrorClass.SchemaInvalid && e.message.includes('台账版本过旧')
+        ? { ...e, errorClass: RequirementsErrorClass.Migration } : e));
+      legacyTouched = true;
+    }
     // v7 的证据与确认仍有效，只修正派生冲突。剩余冲突、待复核项不能随之转为已确认。
     const obsolete = obsoleteTextConflicts(files.requirements, files.conflicts);
-    if (!obsolete.size) return files;
+    if (!obsolete.size) {
+      if (legacyTouched) {
+        task.ledgerVersion += 1;
+        files.report = null;
+        saveTaskFiles(files);
+      }
+      return files;
+    }
     files.conflicts = files.conflicts.filter(c => !obsolete.has(c.id));
     for (const r of files.requirements) {
       if (!r.conflictIds?.some(id => obsolete.has(id))) continue;
@@ -362,11 +380,14 @@ function migrateAndRevalidate(files: TaskWorkspaceFiles): TaskWorkspaceFiles {
   files.requirements = merged.requirements;
   task.schemaVersion = REQUIREMENTS_SCHEMA_VERSION;
   task.status = RequirementsTaskStatus.Partial;
+  // 迁移提示的清除条件：每条旧要求都按当前语义重新提交确认，或显式全量替换。
+  task.migrationPendingIds = revalidated.map(r => r.id);
   task.errors = [
     ...task.errors.filter(e => !e.message.includes('台账版本过旧')),
     {
       stage: RequirementsTaskStage.Validate,
-      errorClass: RequirementsErrorClass.SchemaInvalid,
+      // 复核：迁移影响（旧 confirmed 降级、旧关系作废）单独保存，不得被无关成功提交清掉。
+      errorClass: RequirementsErrorClass.Migration,
       message: `台账版本过旧（v${fromVersion}→v${REQUIREMENTS_SCHEMA_VERSION}），全部要求已按当前语义重验，${downgraded} 条旧 confirmed 降级；旧关系作废，冲突已重算，请重新提交依据`,
       retryable: true,
     },

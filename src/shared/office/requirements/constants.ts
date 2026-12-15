@@ -237,6 +237,8 @@ export const RequirementsErrorClass = {
   AnchorInvalid: 'anchor_invalid',
   QuoteNotFound: 'quote_not_found',
   WorkspaceIo: 'workspace_io',
+  /** 旧台账迁移影响（降级/关系作废），须单独保存，不能靠无关提交清除。 */
+  Migration: 'migration',
   Timeout: 'timeout',
   Internal: 'internal',
 } as const;

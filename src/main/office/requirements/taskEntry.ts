@@ -343,10 +343,19 @@ export function submitWithFiles(
 
   // 已拒绝、待复核和已生效三者独立。只有同项实际更正或成功的全量替换才能关闭问题。
   const replacement = mode === SubmitMode.Replace;
+  // 迁移提示：仅当全部旧要求都已按当前语义重新确认（或显式全量替换）才关闭；
+  // 空批与无关成功提交都不得清除（复核：迁移问题单独保存）。
+  const migrationPending = task.migrationPendingIds ?? [];
+  if (replacement || (migrationPending.length > 0 && migrationPending.every(id => resolved.has(id)))) {
+    task.migrationPendingIds = [];
+  }
+  const migrationSettled = (task.migrationPendingIds ?? []).length === 0;
   const errors: TaskError[] = task.errors.filter(error => {
     if (error.stage === RequirementsTaskStage.Merge) return false;
     if (error.stage !== RequirementsTaskStage.Validate) return true;
     if (replacement) return false;
+    // 复核：迁移影响须单独保存——无关成功提交（resolved 非空）也不得把它清掉。
+    if (error.errorClass === RequirementsErrorClass.Migration) return !migrationSettled;
     if (!error.requirementId) return resolved.size === 0;
     return !resolved.has(error.requirementId);
   });
