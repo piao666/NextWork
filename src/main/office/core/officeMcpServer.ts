@@ -31,7 +31,7 @@ import readline from 'node:readline';
 const serverName = ${JSON.stringify(spec.agent.serverName)};
 const editorName = ${JSON.stringify(spec.editorName)};
 const tools = ${JSON.stringify(spec.agent.tools)};
-const requestTimeoutMs = ${spec.agent.timeoutMs + 5000};
+const requestTimeoutMs = ${Math.max(spec.agent.timeoutMs, spec.agent.maxTimeoutMs ?? 0) + 5000};
 
 function writeDiagnostic(message) {
   process.stderr.write('[' + serverName + '] ' + message + '\n');

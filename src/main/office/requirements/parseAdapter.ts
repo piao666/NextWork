@@ -29,6 +29,10 @@ import type {
   SourceCoverage,
   SourceDocument,
 } from '../../../shared/office/requirements/types';
+import { parseEvidenceIsolated } from './isolatedParse';
+import { isByteRejection } from './parseFailure';
+import { enforceParseTextBudget, PARSE_LIMITS } from './parseLimits';
+import { extractPdfFormFields } from './pdfForm';
 
 export interface EvidenceParseResult {
   document: SourceDocument;
@@ -329,7 +333,7 @@ function walkTable(
   }
 }
 
-export async function parseDocxEvidence(
+export async function parseDocxEvidenceInline(
   buffer: Buffer,
   fileName: string,
   filePath: string,
@@ -350,6 +354,10 @@ export async function parseDocxEvidence(
     blocks: [],
     coverage: { sourceId: '', blocksTotal: 0, ...coverage },
   });
+
+  if (buffer.byteLength > PARSE_LIMITS.maxInputBytes) {
+    return failed(`文件超过解析大小上限（${Math.round(PARSE_LIMITS.maxInputBytes / 1024 / 1024)}MB）`);
+  }
 
   let zip: JSZip;
   try {
@@ -386,6 +394,19 @@ export function rebuildDocxEvidence(buffer: Buffer, source: SourceDocument): Evi
   } });
   const parts = new Map(Object.entries(selected).map(([name, data]) => [name, Buffer.from(data).toString('utf8')]));
   return parseDocxParts(parts, source);
+}
+
+/** DOCX 证据解析入口：生产环境按需 spawn 隔离子进程，测试/缺产物时内联回退。 */
+export async function parseDocxEvidence(
+  buffer: Buffer,
+  fileName: string,
+  filePath: string,
+  entryLimit: number = DEFAULT_DOCX_ENTRY_LIMIT,
+): Promise<EvidenceParseResult> {
+  return parseEvidenceIsolated(
+    { kind: 'docx', buffer, fileName, filePath, entryLimit },
+    () => parseDocxEvidenceInline(buffer, fileName, filePath, entryLimit),
+  );
 }
 
 function parseDocxParts(parts: Map<string, string>, baseDoc: SourceDocument): EvidenceParseResult {
@@ -577,24 +598,27 @@ function parseDocxParts(parts: Map<string, string>, baseDoc: SourceDocument): Ev
   if (revision.hasFootnoteRefs) degradedList.push('footnoteReference/脚注引用（内容见 footnotes 部件）');
   if (revision.hasEndnoteRefs) degradedList.push('endnoteReference/尾注引用（内容见 endnotes 部件）');
 
-  const partial = unreadList.length > 0 || degradedList.length > 0;
+  const budget = enforceParseTextBudget(state.blocks);
+  const partial = unreadList.length > 0 || degradedList.length > 0 || budget.exceeded;
   const reasons: string[] = [];
   if (unreadList.length > 0) reasons.push(`未读取内容载体：${unreadList.join('、')}（内容缺失，未读到不等于不存在）`);
   if (degradedList.length > 0) reasons.push(`降级提取结构：${degradedList.join('、')}（读到了文本但无法可靠还原结构/版面）`);
+  if (budget.exceeded) reasons.push('解析文本超过 16MB 上限，已截断');
   return {
     document: {
       ...baseDoc,
       readStatus: partial ? SourceReadStatus.Partial : SourceReadStatus.Parsed,
       readFailureReason: reasons.length > 0 ? reasons.join('；') : undefined,
     },
-    blocks: state.blocks,
+    blocks: budget.blocks,
     layout: { sectionCount: state.marginsTwips.length, marginsTwips: state.marginsTwips },
     coverage: {
       sourceId: '',
-      blocksTotal: state.blocks.length,
+      blocksTotal: budget.blocks.length,
       unparsedRegions: partial ? [
         ...unreadList.map(t => `内容载体 ${t} 未读取`),
         ...degradedList.map(t => `结构 ${t} 按纯文本降级提取`),
+        ...(budget.exceeded ? ['解析文本超过 16MB 上限，后续内容已截断'] : []),
       ] : undefined,
     },
   };
@@ -617,8 +641,8 @@ function resolvePdfjsAssetDirs(): { cMapUrl?: string; cMapPacked?: boolean; stan
   }
 }
 
-/** PDF 逐页证据解析：页号映射 + 逐页空文本/失败/截断缺口（审查问题 1）。 */
-export async function parsePdfEvidence(
+/** PDF 逐页证据解析实现：页号映射 + 逐页空文本/失败/截断缺口（审查问题 1）。 */
+export async function parsePdfEvidenceInline(
   buffer: Buffer,
   fileName: string,
   filePath: string,
@@ -634,21 +658,47 @@ export async function parsePdfEvidence(
     format: EvidenceFormat.Pdf,
     readStatus: SourceReadStatus.Pending,
   };
+  const failed = (reason: string): EvidenceParseResult => ({
+    document: { ...baseDoc, readStatus: SourceReadStatus.Failed, readFailureReason: reason },
+    blocks: [],
+    coverage: { sourceId: '', blocksTotal: 0 },
+  });
+  if (buffer.byteLength > PARSE_LIMITS.maxInputBytes) {
+    return failed(`文件超过解析大小上限（${Math.round(PARSE_LIMITS.maxInputBytes / 1024 / 1024)}MB）`);
+  }
   const pdfjs = await import('pdfjs-dist/legacy/build/pdf.mjs');
   // CMaps/标准字体目录必传：中文 PDF 常用 CID 编码且不内嵌 ToUnicode，缺 CMaps 时
   // pdfjs 解不出文本，会把有文本层的 PDF 误判为扫描件（P1 自然触发验收实测事故）。
-  const doc = await pdfjs.getDocument({
-    data: new Uint8Array(buffer),
-    useSystemFonts: true,
-    ...resolvePdfjsAssetDirs(),
-  }).promise;
+  let doc: Awaited<ReturnType<typeof pdfjs.getDocument>['promise']>;
+  try {
+    doc = await pdfjs.getDocument({
+      data: new Uint8Array(buffer),
+      useSystemFonts: true,
+      ...resolvePdfjsAssetDirs(),
+    }).promise;
+  } catch (error) {
+    if (!isByteRejection(error)) throw error;
+    const errorName = typeof error === 'object' && error !== null && 'name' in error ? String((error as { name: unknown }).name) : '';
+    const masked = errorName === 'PasswordException'
+      ? 'PDF 受密码保护，无法读取'
+      : 'PDF 文件损坏或无法解析';
+    return failed(masked);
+  }
   const totalPages = doc.numPages;
-  const processedPages = Math.min(totalPages, maxPages);
+  const pageLimit = Math.min(totalPages, maxPages);
+  let processedPages = 0;
+  let timedOut = false;
+  const startedAt = Date.now();
   const blocks: SourceBlock[] = [];
   const failedPages: Array<{ page: number; reason: string }> = [];
   const reviewPages: Array<{ page: number; reason: string }> = [];
   let pagesWithText = 0;
-  for (let page = 1; page <= processedPages; page += 1) {
+  for (let page = 1; page <= pageLimit; page += 1) {
+    if (Date.now() - startedAt > PARSE_LIMITS.timeoutMs) {
+      timedOut = true;
+      break;
+    }
+    processedPages += 1;
     try {
       const pdfPage = await doc.getPage(page);
       const content = await pdfPage.getTextContent();
@@ -661,12 +711,15 @@ export async function parsePdfEvidence(
         // 逐页缺口：无法区分空白页与扫描页 → 待复核（部分扫描不得判为完整解析）
         reviewPages.push({ page, reason: '无文本：空白页或扫描页，待复核（本机 OCR 不可用）' });
       }
+      const annotations: readonly unknown[] = await pdfPage.getAnnotations().catch((): unknown[] => []);
+      const formFields = extractPdfFormFields(annotations);
+      const formText = formFields.map(field => `${field.name}: ${field.value}`).join('\n');
       blocks.push({
         sourceId: '',
         blockId: `p-${page}`,
         order: blocks.length,
         type: SourceBlockType.Paragraph,
-        text,
+        text: formText ? (text ? `${text}\n${formText}` : formText) : text,
         anchor: { kind: BlockAnchorKind.Pdf, page },
         parseMethod: ParseMethod.Native,
         needsReview: !hasText,
@@ -678,10 +731,14 @@ export async function parsePdfEvidence(
   await doc.destroy();
 
   const truncated = totalPages > processedPages;
+  const budget = enforceParseTextBudget(blocks);
+  const finalBlocks = budget.blocks;
   const fullyScanned = processedPages > 0 && pagesWithText === 0;
-  const partial = truncated || failedPages.length > 0 || reviewPages.length > 0;
+  const partial = truncated || timedOut || budget.exceeded || failedPages.length > 0 || reviewPages.length > 0;
   const reasons: string[] = [];
   if (truncated) reasons.push(`maxPages 截断：${processedPages}/${totalPages} 页`);
+  if (timedOut) reasons.push(`解析超时：已处理 ${processedPages}/${totalPages} 页`);
+  if (budget.exceeded) reasons.push('解析文本超过 16MB 上限，已截断');
   if (fullyScanned) reasons.push('全文档无文本层（疑似扫描件），OCR 待复核');
   else if (reviewPages.length > 0) reasons.push(`${reviewPages.length} 页无文本（空白或扫描，待复核）：第 ${reviewPages.map(p => p.page).join('、')} 页`);
   if (failedPages.length > 0) reasons.push(`${failedPages.length} 页解析失败`);
@@ -693,7 +750,7 @@ export async function parsePdfEvidence(
       readStatus: partial ? SourceReadStatus.Partial : SourceReadStatus.Parsed,
       readFailureReason: reasons.length > 0 ? reasons.join('；') : undefined,
     },
-    blocks,
+    blocks: finalBlocks,
     coverage: {
       sourceId: '',
       totalPages,
@@ -701,8 +758,27 @@ export async function parsePdfEvidence(
       failedPages: failedPages.length > 0 ? failedPages : undefined,
       reviewPages: reviewPages.length > 0 ? reviewPages : undefined,
       truncation: truncated ? { limit: maxPages, actual: totalPages, unit: 'pages' } : undefined,
-      blocksTotal: blocks.length,
-      unparsedRegions: fullyScanned ? ['全文档无文本层'] : undefined,
+      blocksTotal: finalBlocks.length,
+      unparsedRegions: (() => {
+        const regions: string[] = [];
+        if (fullyScanned) regions.push('全文档无文本层');
+        if (timedOut) regions.push('解析超时，后续页面未读取');
+        if (budget.exceeded) regions.push('解析文本超过 16MB 上限，后续内容已截断');
+        return regions.length > 0 ? regions : undefined;
+      })(),
     },
   };
+}
+
+/** PDF 证据解析入口：生产环境按需 spawn 隔离子进程，测试/缺产物时内联回退。 */
+export async function parsePdfEvidence(
+  buffer: Buffer,
+  fileName: string,
+  filePath: string,
+  maxPages: number = DEFAULT_PDF_MAX_PAGES,
+): Promise<EvidenceParseResult> {
+  return parseEvidenceIsolated(
+    { kind: 'pdf', buffer, fileName, filePath, maxPages },
+    () => parsePdfEvidenceInline(buffer, fileName, filePath, maxPages),
+  );
 }

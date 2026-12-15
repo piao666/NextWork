@@ -27,6 +27,9 @@ export interface OfficeEditorLabels<TReason extends string = string> {
   /** The read-only notice; `{reasons}` lists the reasons. */
   readOnly: string;
   readOnlyReasons: Record<TReason, string>;
+  /** The notice for preserved, editable content; `{reasons}` lists the advisory reasons. */
+  advisory?: string;
+  advisoryReasons?: Partial<Record<TReason, string>>;
 }
 
 const SAVE_LABEL: Record<Exclude<OfficeSaveState, typeof OfficeSaveState.Loading>, string> = {
@@ -154,6 +157,10 @@ export function OfficeEditorShell<TInfo extends OfficePackageInfo>({
   const [relocating, setRelocating] = useState(false);
   const [relocateFailed, setRelocateFailed] = useState(false);
   const readOnly = state.readOnlyReasons.length > 0;
+  const advisory = !readOnly && state.advisoryReasons.length > 0
+    ? t(labels.advisory ?? 'officeAdvisoryStatus').replace('{reasons}', officeList(
+      state.advisoryReasons.map(reason => labels.advisoryReasons?.[reason] ?? labels.readOnlyReasons[reason]).filter(Boolean)))
+    : undefined;
   const resolve = async (next: ConflictChoice) => {
     if (choice !== next) { setChoice(next); return; }
     setResolving(true);
@@ -195,6 +202,7 @@ export function OfficeEditorShell<TInfo extends OfficePackageInfo>({
             {state.status === OfficeSaveState.Saved && <CheckIcon className="h-3.5 w-3.5 text-emerald-600" />}
             {t(saveLabel)}
             {state.status !== OfficeSaveState.Saved && state.draftSafe && <span className="opacity-60">· {t('officeDraftSafe')}</span>}
+            {advisory && <span className="lobster-office-advisory">{advisory}</span>}
           </span>
         )}
         {!readOnly && (

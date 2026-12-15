@@ -14,6 +14,15 @@
   padding: 8px 12px;
   flex-shrink: 0;
 }
+.lobster-office-advisory {
+  margin-left: 6px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  border: 1px solid rgba(217, 119, 6, .35);
+  background: rgba(245, 158, 11, .14);
+  font-size: 11px;
+  line-height: 1.5;
+}
 .lobster-office-statusbar, .lobster-office-toolbar {
   border-bottom: 1px solid rgba(128, 128, 128, .18);
 }

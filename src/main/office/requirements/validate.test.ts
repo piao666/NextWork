@@ -3,6 +3,8 @@
  */
 import { describe, expect, test } from 'vitest';
 
+import type { ProposedRequirement } from '../../../shared/office/requirements/types';
+import { inferredUnit } from './normalizeValue';
 import { chineseNumberToValue, extractFontSizePts, extractQuoteNumbers } from './validate';
 
 describe('chineseNumberToValue', () => {
@@ -39,5 +41,21 @@ describe('extractFontSizePts (审查 E：完整词匹配)', () => {
   });
   test('「四号」解析为 14pt', () => {
     expect(extractFontSizePts('正文使用四号字体。')).toEqual([14]);
+  });
+});
+
+describe('inferredUnit (原始引文边界)', () => {
+  const quoteOnly = (value: number, subject = 'payment.amount') => ({ value, subject }) as ProposedRequirement;
+
+  test('keeps value-bearing marks and units from the raw quote instead of normalized text', () => {
+    expect(inferredUnit(quoteOnly(-5), '变化幅度为-5%。')).toBe('%');
+    expect(inferredUnit(quoteOnly(50), '占比为50％。')).toBe('％');
+    expect(inferredUnit(quoteOnly(20000), '人民币贰万元整。')).toBe('元');
+    expect(inferredUnit(quoteOnly(1.5), '金额为1.5万元。')).toBe('万元');
+  });
+
+  test('does not invent a unit when the raw quote does not contain one', () => {
+    expect(inferredUnit(quoteOnly(5), '数量为 5 。')).toBeUndefined();
+    expect(inferredUnit(quoteOnly(15), '金额为1.5万元。')).toBeUndefined();
   });
 });

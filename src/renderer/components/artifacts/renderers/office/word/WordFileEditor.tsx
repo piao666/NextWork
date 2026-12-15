@@ -27,6 +27,7 @@ const WORD_LABELS: OfficeEditorLabels<WordReadOnlyReason> = {
   accessFailed: 'wordAccessFailed',
   inUse: 'wordInUse',
   readOnly: 'wordReadOnly',
+  advisory: 'officeAdvisoryStatus',
   readOnlyReasons: {
     [WordReadOnlyReason.Comments]: 'wordReadOnlyComments',
     [WordReadOnlyReason.Revisions]: 'wordReadOnlyRevisions',
@@ -35,6 +36,11 @@ const WORD_LABELS: OfficeEditorLabels<WordReadOnlyReason> = {
     [WordReadOnlyReason.Signature]: 'wordReadOnlySignature',
     [WordReadOnlyReason.Macros]: 'wordReadOnlyMacros',
     [WordReadOnlyReason.ExternalContent]: 'wordReadOnlyExternal',
+  },
+  advisoryReasons: {
+    [WordReadOnlyReason.Comments]: 'wordReadOnlyComments',
+    [WordReadOnlyReason.Revisions]: 'wordAdvisoryRevisions',
+    [WordReadOnlyReason.Embedded]: 'wordReadOnlyEmbedded',
   },
 };
 

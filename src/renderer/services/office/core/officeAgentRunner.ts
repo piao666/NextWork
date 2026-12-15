@@ -31,7 +31,7 @@ export function agentSaveOutcome<TInfo extends OfficePackageInfo>(document: Offi
 /** How one format answers its agent tools. */
 export interface OfficeAgentAdapter<TSession> {
   editor: OfficeEditorSpec;
-  tools: { read: string; edit: string };
+  tools: { read: string; edit: string; resolve?: string };
   /** What the agent calls an open file, e.g. `workbook`. */
   noun: string;
   /** Desktop apps to suggest for files that open read only, e.g. `Excel/WPS`. */
@@ -48,6 +48,8 @@ export interface OfficeAgentAdapter<TSession> {
   read: (session: TSession, args: Record<string, unknown>) => Promise<Record<string, unknown>> | Record<string, unknown>;
   /** Applies checked edits; `revision` is the one the agent named. */
   edit: (session: TSession, args: Record<string, unknown>, revision: number) => Promise<OfficeAgentToolResult>;
+  /** Resolves pending revisions; `revision` is the one the agent named. */
+  resolve?: (session: TSession, args: Record<string, unknown>, revision: number) => Promise<OfficeAgentToolResult>;
 }
 
 /** Show the file in the right-side panel when the current task already lists it. */
@@ -80,7 +82,10 @@ export function createOfficeAgentHandler<TSession extends OfficeEditorSession<Of
   };
 
   const run = async (request: OfficeAgentRequest): Promise<OfficeAgentToolResult> => {
-    if (request.tool !== tools.read && request.tool !== tools.edit) return agentFailure(`Unknown ${editor.editorName} tool "${request.tool}".`);
+    if (request.tool !== tools.read && request.tool !== tools.edit
+      && (tools.resolve === undefined || request.tool !== tools.resolve)) {
+      return agentFailure(`Unknown ${editor.editorName} tool "${request.tool}".`);
+    }
     const args = request.args ?? {};
     const filePath = typeof args.path === 'string' ? args.path.trim() : '';
     if (!filePath.toLowerCase().endsWith(editor.extension)) return agentFailure(`"path" must be the absolute path of a ${editor.extension} file.`);
@@ -106,6 +111,10 @@ export function createOfficeAgentHandler<TSession extends OfficeEditorSession<Of
     const expected = numberArg(args.expectedRevision);
     if (expected !== undefined && expected !== revision) {
       return agentFailure(`The ${noun} changed since revision ${expected} (now ${revision}); the user may have edited it. Call ${tools.read} again.`);
+    }
+    if (request.tool === tools.resolve) {
+      if (!adapter.resolve) return agentFailure(`Unknown ${editor.editorName} tool "${request.tool}".`);
+      return adapter.resolve(session, args, revision);
     }
     return adapter.edit(session, args, revision);
   };

@@ -13,6 +13,7 @@ const OFFICE_TOOL_DISPLAY_NAMES: Record<string, string> = {
   [SheetAgentTool.Edit]: '编辑表格',
   [WordAgentTool.Read]: '读取文档',
   [WordAgentTool.Edit]: '编辑文档',
+  [WordAgentTool.ResolveRevisions]: '处理修订',
   [SlidesAgentTool.Read]: '读取演示文稿',
   [SlidesAgentTool.Edit]: '编辑演示文稿',
 };

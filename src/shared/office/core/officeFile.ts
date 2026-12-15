@@ -80,6 +80,11 @@ export const OFFICE_DOC_EDIT_SAFE_MAX_BYTES = OFFICE_DOC_EDIT_SAFE_MAX_BYTES_BY_
 /** What package admission learned; any read-only reason keeps the document in viewing mode. */
 export interface OfficePackageInfo<TReason extends string = string> {
   readOnly: TReason[];
+  /**
+   * Content the open core preserves but does not manage. It is shown to the user as a notice,
+   * but unlike `readOnly` it does not lock editing: writes keep these parts byte-for-byte.
+   */
+  advisory?: TReason[];
 }
 
 export type OfficeFileSnapshot<TInfo extends OfficePackageInfo> = TInfo & {

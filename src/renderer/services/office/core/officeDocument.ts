@@ -24,6 +24,8 @@ export interface OfficeDocumentState<TReason extends string = string> {
   needsResolution: boolean;
   originalCopyPath?: string;
   readOnlyReasons: TReason[];
+  /** Preserved, unmanaged content (e.g. tracked changes); shown as a notice without locking. */
+  advisoryReasons: TReason[];
   /** Another program, such as Excel or WPS, holds the file open; edits wait here until it closes it. */
   inUse: boolean;
 }
@@ -105,7 +107,8 @@ export class OfficeDocument<TInfo extends OfficePackageInfo> {
     this.packageInfo = packageInfoOf(file);
     this.state = {
       ready: false, status: OfficeSaveState.Loading, draftSafe: true, restored: false,
-      needsResolution: Boolean(file.recovery), readOnlyReasons: file.readOnly, inUse: Boolean(file.inUse),
+      needsResolution: Boolean(file.recovery), readOnlyReasons: file.readOnly, advisoryReasons: file.advisory ?? [],
+      inUse: Boolean(file.inUse),
     };
   }
 
@@ -155,7 +158,7 @@ export class OfficeDocument<TInfo extends OfficePackageInfo> {
       const restored = Boolean(opened.recovery);
       // Recovery is shown for an explicit choice. Opening a file must never overwrite it.
       this.publish({ ready: true, restored, status: restored ? OfficeSaveState.Conflict : OfficeSaveState.Saved,
-        readOnlyReasons: this.packageInfo.readOnly });
+        readOnlyReasons: this.packageInfo.readOnly, advisoryReasons: this.packageInfo.advisory ?? [] });
       console.debug(`[OfficeDocDiag] ${this.options.logTag} initialize end elapsedMs=${Math.round(performance.now() - initT0)}`);
     } catch (error) {
       console.error(`[OfficeDocDiag] ${this.options.logTag} initialize failed elapsedMs=${Math.round(performance.now() - initT0)}`, error);
@@ -326,7 +329,8 @@ export class OfficeDocument<TInfo extends OfficePackageInfo> {
         throw error;
       }
       this.baseVersion = result.value.version;
-      this.publish({ status: OfficeSaveState.Saved, errorCode: undefined, issue: undefined, readOnlyReasons: this.packageInfo.readOnly });
+      this.publish({ status: OfficeSaveState.Saved, errorCode: undefined, issue: undefined,
+        readOnlyReasons: this.packageInfo.readOnly, advisoryReasons: this.packageInfo.advisory ?? [] });
     } catch (error) {
       console.warn(`${this.options.logTag} Could not refresh document:`, error);
       this.publish({ status: OfficeSaveState.Error, errorCode: OfficeFileError.Io });
@@ -365,7 +369,8 @@ export class OfficeDocument<TInfo extends OfficePackageInfo> {
       }
       this.baseVersion = current.value.version;
       this.publish({ status: keepMine ? OfficeSaveState.Pending : OfficeSaveState.Saved, restored: false, needsResolution: false,
-        errorCode: undefined, issue: undefined, readOnlyReasons: this.packageInfo.readOnly, inUse: Boolean(current.value.inUse) });
+        errorCode: undefined, issue: undefined, readOnlyReasons: this.packageInfo.readOnly,
+        advisoryReasons: this.packageInfo.advisory ?? [], inUse: Boolean(current.value.inUse) });
     } catch (error) {
       console.error(`${this.options.logTag} Could not resolve document conflict:`, error);
       this.publish({ status: OfficeSaveState.Conflict, errorCode: OfficeFileError.Io });

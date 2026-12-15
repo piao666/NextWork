@@ -26,6 +26,7 @@ import type {
   VersionRelation,
 } from '../../../shared/office/requirements/types';
 import { comparableValue, isIdentifier, numericValue } from './normalizeValue';
+import { quoteMatchesText } from './quoteMatch';
 
 export type { VersionRelation };
 
@@ -143,7 +144,7 @@ export function verifyEvidence(
   if (!context.documents.some(d => d.id === evidence.documentId)) return '依据来源文件不存在';
   const block = context.blocks.find(b => b.sourceId === evidence.documentId && b.blockId === evidence.blockId);
   if (!block || block.type === SourceBlockType.Table || block.needsReview) return '依据来源块不存在或不可引用';
-  if (!normalizeForSearch(block.text).includes(normalizeForSearch(evidence.quote))) {
+  if (!quoteMatchesText(block.text, evidence.quote)) {
     return '依据引文无法在来源块中核验';
   }
   if (superseded.source.documentId === evidence.documentId && superseded.source.blockId === evidence.blockId) {
@@ -159,7 +160,7 @@ export function verifyEvidence(
   if (!next.sourceVerified || !superseded.sourceVerified || next.scope !== superseded.scope
     || next.subject !== superseded.subject || next.source.documentId !== evidence.documentId
     || next.source.blockId !== evidence.blockId || next.source.page !== evidence.page
-    || !normalizeForSearch(evidence.quote).includes(normalizeForSearch(next.source.quote))) {
+    || !quoteMatchesText(evidence.quote, next.source.quote)) {
     return '依据未覆盖同一范围内的新条款，请重新提交依据';
   }
   return null;

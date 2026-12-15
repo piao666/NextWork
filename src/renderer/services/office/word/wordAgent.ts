@@ -2,10 +2,14 @@ import { createServerAutomationHost } from '@docx-editor.dev/core/automation';
 
 import { OfficeFileError } from '../../../../shared/office/core/officeFile';
 import { WORD_EDITOR } from '../../../../shared/office/editors';
-import { WordAgentTool } from '../../../../shared/office/word/wordAgent';
+import { WORD_AGENT_AUTHOR, WordAgentTool, WordEditMode, WordRevisionAction } from '../../../../shared/office/word/wordAgent';
+import { isWordEditSuccess } from '../../../../shared/office/word/wordEditOutcomes';
 import { agentFailure, agentReply, agentSaveOutcome, createOfficeAgentHandler, numberArg } from '../core/officeAgentRunner';
-import { applyWordEdits, readWordDocument, type WordAgentEdit, WordAgentError } from './wordAgentOperations';
+import {
+  applyWordEdits, listWordRevisions, readWordDocument, resolveWordRevisions, type WordAgentEdit, WordAgentError,
+} from './wordAgentOperations';
 import { acquireWordEditor, type WordEditorSession } from './wordEditorSession';
+import { findStructurallyDeletedParagraphIds } from './wordStructuralRevisions';
 
 const LOCKING_APPS = 'Word or WPS';
 
@@ -21,7 +25,7 @@ const OPEN_FAILURE: Record<string, string> = {
 
 export const handleWordAgentRequest = createOfficeAgentHandler<WordEditorSession>({
   editor: WORD_EDITOR,
-  tools: { read: WordAgentTool.Read, edit: WordAgentTool.Edit },
+  tools: { read: WordAgentTool.Read, edit: WordAgentTool.Edit, resolve: WordAgentTool.ResolveRevisions },
   noun: 'document',
   desktopApps: 'Word/WPS',
   lockingApps: LOCKING_APPS,
@@ -30,13 +34,34 @@ export const handleWordAgentRequest = createOfficeAgentHandler<WordEditorSession
   isRefusal: (error): error is WordAgentError => error instanceof WordAgentError,
   revision: session => session.withAutomation(host => host.revision()),
 
-  read: (session, args) => {
+  read: async (session, args) => {
     const state = session.document.getSnapshot();
-    const document = session.withAutomation(host => readWordDocument(host, { offset: numberArg(args.offset), limit: numberArg(args.limit) }));
+    const readKey = `${numberArg(args.offset) ?? 0}:${numberArg(args.limit) ?? 300}`;
+    const deletedParagraphIds = await findStructurallyDeletedParagraphIds(await session.save());
+    const read = session.withAutomation(host => {
+      const revision = host.revision();
+      if (session.isDuplicateWordRead(readKey, revision)) return { duplicate: true as const };
+      const parsed = readWordDocument(host, {
+        offset: numberArg(args.offset), limit: numberArg(args.limit), deletedParagraphIds,
+      });
+      const revisions = listWordRevisions(host).map(revision => ({ ...revision, owned: session.ownsRevision(revision.id) }));
+      session.markWordRead(readKey, revision);
+      return { duplicate: false as const, document: { ...parsed, revisions } };
+    });
     const selection = session.selectionSummary();
+    if (read.duplicate) {
+      return {
+        path: session.document.file.filePath,
+        already_read: true,
+        status: 'full_text_omitted_already_returned',
+        explanation: 'This exact document revision was already returned IN FULL earlier. The text is withheld here only to avoid re-sending it. This is not a truncation, an error, an excerpt, or a placeholder, and the document is not empty.',
+        next_required_action: 'Use the full text from the earlier word_read result, or proceed to edit. Do NOT call word_read for this document again until it changes.',
+        ...(selection ? { selection } : {}),
+      };
+    }
     return {
       path: session.document.file.filePath,
-      ...document,
+      ...read.document,
       ...(state.readOnlyReasons.length ? { readOnly: state.readOnlyReasons } : {}),
       ...(selection ? { selection } : {}),
     };
@@ -44,24 +69,87 @@ export const handleWordAgentRequest = createOfficeAgentHandler<WordEditorSession
 
   edit: async (session, args, revision) => {
     const edits = Array.isArray(args.edits) ? args.edits as WordAgentEdit[] : [];
+    if (args.mode !== undefined && args.mode !== WordEditMode.Direct && args.mode !== WordEditMode.Tracked) {
+      return agentFailure('"mode" must be "direct" or "tracked".');
+    }
+    const mode = args.mode === WordEditMode.Tracked ? WordEditMode.Tracked : WordEditMode.Direct;
+    const sourceBytes = await session.save();
+    const deletedParagraphIds = await findStructurallyDeletedParagraphIds(sourceBytes);
     // Rehearse on a headless copy: a refusal must leave the visible document untouched.
-    const copy = createServerAutomationHost(await session.save());
+    const copy = createServerAutomationHost(sourceBytes);
     if (!copy.ok) return agentFailure(`The current document could not be copied for editing (${copy.reason}).`);
+    let preview;
     try {
-      applyWordEdits(copy.host, { edits });
+      preview = applyWordEdits(copy.host, { edits, mode, author: WORD_AGENT_AUTHOR, deletedParagraphIds });
     } catch (error) {
-      if (error instanceof WordAgentError) return agentFailure(`${error.message} Nothing was changed.`);
+      if (error instanceof WordAgentError) {
+        return agentFailure(JSON.stringify({
+          error: error.message, changed: false, applied: 0, proposed: 0, commits: 0, outcomes: [],
+        }));
+      }
       throw error;
     } finally {
       copy.host.dispose();
     }
+    const refused = preview.outcomes.find(outcome => !isWordEditSuccess(outcome));
+    if (refused) {
+      const reason = refused.error ?? refused.reason ?? 'An edit could not be applied.';
+      return agentFailure(JSON.stringify({
+        error: reason, changed: false, applied: 0, proposed: 0, commits: 0, outcomes: preview.outcomes,
+      }, null, 2));
+    }
     const result = session.withAutomation(host => {
       if (host.revision() !== revision) throw new WordAgentError(`The user edited the document while the change was prepared. Call ${WordAgentTool.Read} again.`);
-      return applyWordEdits(host, { edits });
+      return applyWordEdits(host, {
+        edits, mode, author: WORD_AGENT_AUTHOR, deletedParagraphIds, expectedRevision: revision,
+      });
     });
+    session.addOwnedRevisions(result.createdRevisionIds ?? []);
+    session.clearWordReadCache();
     session.recordEditSteps(result.commits);
     if (result.paragraphs[0]) session.reveal(result.paragraphs[0].id);
     await session.document.flush();
-    return agentReply({ ...result, ...agentSaveOutcome(session.document, LOCKING_APPS) });
+    const reply = { ...result, ...agentSaveOutcome(session.document, LOCKING_APPS) };
+    const failedLive = result.outcomes.find(outcome => !isWordEditSuccess(outcome));
+    if (failedLive) {
+      return agentFailure(JSON.stringify({
+        ...reply, changed: result.applied + result.proposed > 0,
+        error: failedLive.error ?? failedLive.reason ?? 'An edit could not be applied.',
+        message: 'The live edit stopped at this outcome; earlier outcomes may already have taken effect. Call word_read before retrying.',
+      }, null, 2));
+    }
+    return agentReply(reply);
+  },
+
+  resolve: async (session, args, revision) => {
+    const action = args.action;
+    if (action !== WordRevisionAction.Accept && action !== WordRevisionAction.Reject) {
+      return agentFailure('"action" must be "accept" or "reject".');
+    }
+    let requested: string[] | undefined;
+    if (args.revisions !== undefined) {
+      if (!Array.isArray(args.revisions) || args.revisions.some(id => typeof id !== 'string' || !id.length)) {
+        return agentFailure('"revisions" must be an array of revision ids from word_read.');
+      }
+      requested = args.revisions as string[];
+    }
+    try {
+      const resolved = session.withAutomation(host => {
+        if (host.revision() !== revision) {
+          throw new WordAgentError(`The document changed since revision ${revision}. Call ${WordAgentTool.Read} again.`);
+        }
+        const result = resolveWordRevisions(host, { action, revisionIds: requested, ownedIds: session.ownedRevisions() });
+        const remaining = listWordRevisions(host).map(revision => revision.id);
+        return { result, remaining };
+      });
+      session.retainOwnedRevisions(resolved.remaining);
+      session.clearWordReadCache();
+      session.recordEditSteps(resolved.result.commits);
+      if (resolved.result.commits > 0) await session.document.flush();
+      return agentReply({ ...resolved.result, ...agentSaveOutcome(session.document, LOCKING_APPS) });
+    } catch (error) {
+      if (error instanceof WordAgentError) return agentFailure(error.message);
+      throw error;
+    }
   },
 });

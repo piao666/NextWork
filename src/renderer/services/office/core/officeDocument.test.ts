@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 
 import {
-  type OfficeFileApi, OFFICE_DOC_EDIT_SAFE_MAX_BYTES_BY_FORMAT, OfficeFileError, type OfficeOpenResult, type OfficePackageInfo,
+OFFICE_DOC_EDIT_SAFE_MAX_BYTES_BY_FORMAT,   type OfficeFileApi, OfficeFileError, type OfficeOpenResult, type OfficePackageInfo,
   type OfficeRelocateReceipt, type OfficeResult, type OfficeWriteRequest,
 } from '../../../../shared/office/core/officeFile';
 import { SheetHiddenContent, SheetReadOnlyReason } from '../../../../shared/office/sheet/sheetFile';
@@ -325,6 +325,37 @@ describe.each(FORMATS)('$name document revisions and recovery', format => {
     await document.refresh();
     expect(document.locked).toBe(false);
     expect(port.setReadOnly).toHaveBeenLastCalledWith(false);
+  });
+});
+
+describe('advisory content', () => {
+  type Info = OfficePackageInfo & Record<string, unknown>;
+  test('shows a notice without locking or switching the editor to read-only', async () => {
+    const file: OfficeOpenResult<Info> = {
+      sessionId: 'handle', filePath: '/report.docx', bytes: bytes('tracked'), version: 'v1',
+      readOnly: [], advisory: [WordReadOnlyReason.Revisions],
+    };
+    const api = {
+      open: vi.fn(async () => success(file)),
+      read: vi.fn(async () => success(file)),
+      checkpoint: vi.fn(async (): Promise<OfficeResult<null>> => success(null)),
+      save: vi.fn(async () => success({ version: 'v2' })),
+      relocate: vi.fn(async (): Promise<OfficeResult<OfficeRelocateReceipt>> => success({ filePath: '/report.docx', version: 'v2' })),
+      discardDraft: vi.fn(async (): Promise<OfficeResult<null>> => success(null)),
+      release: vi.fn(async () => undefined),
+    } satisfies OfficeFileApi<Info>;
+    const port = {
+      load: vi.fn(async (_bytes: Uint8Array) => undefined), save: vi.fn(async () => bytes('edited')), setReadOnly: vi.fn(),
+    } satisfies OfficeEditorPort;
+    const document = new OfficeDocument<Info>(file, api, port, { autosaveDelayMs: AUTOSAVE_MS, logTag: '[TestDocument]', editSafeMaxBytes: 2 * MB });
+
+    await document.initialize();
+
+    expect(document.locked).toBe(false);
+    expect(port.setReadOnly).toHaveBeenLastCalledWith(false);
+    expect(document.getSnapshot()).toMatchObject({
+      status: OfficeSaveState.Saved, readOnlyReasons: [], advisoryReasons: [WordReadOnlyReason.Revisions],
+    });
   });
 });
 

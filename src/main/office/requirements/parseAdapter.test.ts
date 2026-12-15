@@ -64,6 +64,37 @@ function makePdf(pages: string[]): Buffer {
   return Buffer.from(out, 'latin1');
 }
 
+function makeAnnotationPdf(text: string, annotations: Array<{ name: string; value: string; flags?: number }>): Buffer {
+  const objects: string[] = [];
+  const pageId = 3;
+  const contentId = 4;
+  const fontId = 5;
+  const annotIds = annotations.map((_, i) => 6 + i);
+  objects[1] = `1 0 obj\n<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [${annotIds.map(id => `${id} 0 R`).join(' ')}] >> >>\nendobj\n`;
+  objects[2] = '2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n';
+  objects[pageId] = `3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 ${fontId} 0 R >> >> /Contents ${contentId} 0 R /Annots [${annotIds.map(id => `${id} 0 R`).join(' ')}] >>\nendobj\n`;
+  const stream = text ? `BT /F1 12 Tf 72 720 Td (${text}) Tj ET` : '';
+  objects[contentId] = `${contentId} 0 obj\n<< /Length ${stream.length} >>\nstream\n${stream}\nendstream\nendobj\n`;
+  objects[fontId] = `${fontId} 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n`;
+  annotations.forEach((annotation, i) => {
+    const flags = annotation.flags ?? 0;
+    objects[annotIds[i]] = `${annotIds[i]} 0 obj\n<< /Type /Annot /Subtype /Widget /FT /Tx /T (${annotation.name}) /V (${annotation.value}) /Ff ${flags} /Rect [72 700 200 720] /P ${pageId} 0 R >>\nendobj\n`;
+  });
+  let out = '%PDF-1.4\n';
+  const offsets: number[] = [0];
+  for (let i = 1; i < objects.length; i += 1) {
+    offsets[i] = out.length;
+    out += objects[i];
+  }
+  const xrefStart = out.length;
+  out += `xref\n0 ${objects.length}\n0000000000 65535 f \n`;
+  for (let i = 1; i < objects.length; i += 1) {
+    out += `${String(offsets[i]).padStart(10, '0')} 00000 n \n`;
+  }
+  out += `trailer\n<< /Size ${objects.length} /Root 1 0 R >>\nstartxref\n${xrefStart}\n%%EOF`;
+  return Buffer.from(out, 'latin1');
+}
+
 describe('parseDocxEvidence', () => {
   test('attributed paragraphs captured; stable anchors across table interleave', async () => {
     const result = await parseDocxEvidence(await makeDocx(), 't.docx', '/tmp/t.docx');
@@ -175,5 +206,28 @@ describe('parsePdfEvidence', () => {
     expect(result.document.readStatus).toBe(SourceReadStatus.Partial);
     expect(result.document.readFailureReason).toContain('扫描件');
     expect(result.coverage.unparsedRegions).toEqual(['全文档无文本层']);
+  });
+
+  test('extracts form fields and keeps scanned discipline for form-only pages', async () => {
+    const withText = await parsePdfEvidence(makeAnnotationPdf('BIDDING FORM', [
+      { name: 'bidderName', value: 'Acme' },
+      { name: 'secret', value: 'hunter2', flags: 1 << 13 },
+    ]), 'f.pdf', '/tmp/f.pdf');
+    expect(withText.document.readStatus).toBe(SourceReadStatus.Parsed);
+    expect(withText.blocks[0].text).toContain('BIDDING FORM');
+    expect(withText.blocks[0].text).toContain('bidderName: Acme');
+    expect(withText.blocks[0].text).not.toContain('hunter2');
+
+    const formOnly = await parsePdfEvidence(makeAnnotationPdf('', [{ name: 'bidderName', value: 'Acme' }]), 's.pdf', '/tmp/s.pdf');
+    expect(formOnly.document.readStatus).toBe(SourceReadStatus.Partial);
+    expect(formOnly.blocks[0].needsReview).toBe(true);
+    expect(formOnly.blocks[0].text).toBe('bidderName: Acme');
+    expect(formOnly.coverage.unparsedRegions).toEqual(['全文档无文本层']);
+  });
+
+  test('masks password and malformed PDF failures as non-retryable', async () => {
+    const result = await parsePdfEvidence(Buffer.from('%PDF-1.4 broken'), 'bad.pdf', '/tmp/bad.pdf');
+    expect(result.document.readStatus).toBe(SourceReadStatus.Failed);
+    expect(result.document.readFailureReason).toBe('PDF 文件损坏或无法解析');
   });
 });

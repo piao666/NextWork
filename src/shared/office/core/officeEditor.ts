@@ -31,6 +31,10 @@ export interface OfficeEditorSpec {
     readonly serverName: string;
     readonly tools: readonly OfficeToolDefinition[];
     readonly timeoutMs: number;
+    /** Optional per-call timeout (e.g. an edit batch scales with its size); falls back to timeoutMs. */
+    readonly timeoutForCall?: (tool: string, args: Record<string, unknown>) => number;
+    /** Largest timeout a call can receive; the generated MCP server waits this long. */
+    readonly maxTimeoutMs?: number;
     /** Guidance for the managed AGENTS.md section, when the tool descriptions are not enough. */
     readonly prompt?: string;
   };

@@ -34,6 +34,7 @@ import {
   CN_FONT_SIZE_PT, extractFontSizePts, extractIdentifierTokens, extractQuoteDates, extractQuoteNumbers,
   inferredUnit, isIdentifier, lengthToMm, numericValue, quantity, quoteQuantities,
 } from './normalizeValue';
+import { quoteMatchesText } from './quoteMatch';
 
 export { chineseNumberToValue, CN_FONT_SIZE_PT, extractFontSizePts, extractQuoteNumbers } from './normalizeValue';
 export interface ValidationResult {
@@ -300,7 +301,7 @@ export function validateProposedRequirement(
   const quote = typeof proposed.source?.quote === 'string' ? proposed.source.quote : '';
   if (!quote.trim()) {
     fail(RequirementsErrorClass.QuoteNotFound, 'quote 缺失：每条要求必须指向原文');
-  } else if (block && !normalizeForSearch(block.text).includes(normalizeForSearch(quote))) {
+  } else if (block && !quoteMatchesText(block.text, quote)) {
     fail(RequirementsErrorClass.QuoteNotFound, `quote 在来源块文本中不可检索: ${quote.slice(0, 60)}`);
   }
   if (block && proposed.source?.page !== undefined && block.anchor.kind === 'pdf' && block.anchor.page !== proposed.source.page) {

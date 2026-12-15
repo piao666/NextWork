@@ -55,6 +55,13 @@ export class WordEditorSession extends OfficeEditorSession<WordPackageInfo> {
   private groupedUndo: EditStepGroup[] = [];
   private groupedRedo: EditStepGroup[] = [];
   private readOnly = false;
+  /** Automation host reused across calls so revision handles stay valid between read/edit/resolve. */
+  private automationHost?: AutomationHost;
+  private automationEditor?: DocxEditorInstance;
+  /** Revision handles produced by this session's tracked edits; others are never resolved by the agent. */
+  private ownedRevisionIds = new Set<string>();
+  /** Last full/partial word_read identity for the same revision; cleared on edits. */
+  private lastWordRead?: { key: string; revision: number };
   /** Package size as last opened or saved, plus pictures inserted since. */
   private packageBytes = 0;
   private insertingImage = false;
@@ -127,6 +134,9 @@ export class WordEditorSession extends OfficeEditorSession<WordPackageInfo> {
     // start/end 分行打，卡死时最后一条 start 即卡点。
     console.debug(`[OfficeDocDiag] word-editor load start bytes=${bytes.byteLength}`);
     const t0 = performance.now();
+    this.disposeAutomationHost();
+    this.ownedRevisionIds.clear();
+    this.lastWordRead = undefined;
     const wasmStage = { end: () => console.debug(`[OfficeDocDiag] word-editor prepare-wasm end elapsedMs=${Math.round(performance.now() - t0)}`) };
     await prepareWordLayout();
     wasmStage.end();
@@ -249,12 +259,48 @@ export class WordEditorSession extends OfficeEditorSession<WordPackageInfo> {
   /** Run one agent call against the live document through the engine's automation protocol. */
   withAutomation<T>(operation: (host: AutomationHost) => T): T {
     if (!this.editor) throw new Error('Word editor is not ready');
-    const host = createBrowserAutomationHost(this.editor);
-    try {
-      return operation(host);
-    } finally {
-      host.dispose();
+    if (!this.automationHost || this.automationEditor !== this.editor) {
+      this.disposeAutomationHost();
+      this.automationHost = createBrowserAutomationHost(this.editor);
+      this.automationEditor = this.editor;
     }
+    return operation(this.automationHost);
+  }
+
+  ownsRevision(id: string): boolean {
+    return this.ownedRevisionIds.has(id);
+  }
+
+  ownedRevisions(): ReadonlySet<string> {
+    return new Set(this.ownedRevisionIds);
+  }
+
+  isDuplicateWordRead(key: string, revision: number): boolean {
+    return this.lastWordRead?.key === key && this.lastWordRead.revision === revision;
+  }
+
+  markWordRead(key: string, revision: number): void {
+    this.lastWordRead = { key, revision };
+  }
+
+  clearWordReadCache(): void {
+    this.lastWordRead = undefined;
+  }
+
+  addOwnedRevisions(ids: readonly string[]): void {
+    for (const id of ids) this.ownedRevisionIds.add(id);
+  }
+
+  /** Keep only owned handles that still exist after a resolve or other document change. */
+  retainOwnedRevisions(currentIds: readonly string[]): void {
+    const current = new Set(currentIds);
+    for (const id of [...this.ownedRevisionIds]) if (!current.has(id)) this.ownedRevisionIds.delete(id);
+  }
+
+  private disposeAutomationHost(): void {
+    this.automationHost?.dispose();
+    this.automationHost = undefined;
+    this.automationEditor = undefined;
   }
 
   private revision(): number {
@@ -347,6 +393,7 @@ export class WordEditorSession extends OfficeEditorSession<WordPackageInfo> {
   }
 
   protected disposeEditor(): void {
+    this.disposeAutomationHost();
     this.composition.dispose();
     this.stopChange?.();
     this.stopSnapshot?.();

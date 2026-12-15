@@ -2,7 +2,10 @@ import type { BrowserWindow, IpcMainEvent } from 'electron';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 
 import type { OfficeAgentRequest, OfficeAgentResponse } from '../../../shared/office/core/officeFile';
-import { OfficeAgentBridge } from './officeAgentBridge';
+import { wordAgentTimeoutMs } from '../../../shared/office/word/wordAgent';
+import {
+  isOfficeAgentTimeoutSentinel, OFFICE_AGENT_TIMEOUT_SENTINEL, OfficeAgentBridge, type OfficeAgentBridgeOptions,
+} from './officeAgentBridge';
 
 /**
  * 桥接层的三条路径（2026-11-27 新增）：
@@ -19,7 +22,7 @@ interface FakeWindow {
   respond: (response: OfficeAgentResponse) => void;
 }
 
-function makeBridge(timeoutMs = 60_000): { bridge: OfficeAgentBridge; fake: FakeWindow } {
+function makeBridge(timeoutMs = 60_000, extra: Partial<OfficeAgentBridgeOptions> = {}): { bridge: OfficeAgentBridge; fake: FakeWindow } {
   const sent: OfficeAgentRequest[] = [];
   const mainFrame = {};
   const webContents = {
@@ -35,6 +38,7 @@ function makeBridge(timeoutMs = 60_000): { bridge: OfficeAgentBridge; fake: Fake
     timeoutMs,
     editorName: 'Excel',
     logTag: '[SheetAgent]',
+    ...extra,
   });
   const respond = (response: OfficeAgentResponse): void => {
     bridge.handleResponse(
@@ -86,8 +90,10 @@ describe('OfficeAgentBridge acknowledgement', () => {
     await vi.advanceTimersByTimeAsync(50_000);
     const result = await pending;
     expect(result.isError).toBe(true);
-    expect(result.content[0].text).toContain('did not finish within 60s');
-    expect(result.content[0].text).toContain('Do not retry the same call');
+    expect(result.content[0].text).toContain('did not confirm within 60s');
+    expect(result.content[0].text).toContain('MAY OR MAY NOT');
+    expect(result.content[0].text).toContain('excel_read');
+    expect(result.content[0].text).toContain('do not retry the same call');
   });
 
   test('passes a normal result through after acknowledging', async () => {
@@ -131,5 +137,70 @@ describe('OfficeAgentBridge acknowledgement', () => {
     const result = await pending;
     expect(result.isError).toBe(true);
     expect(result.content[0].text).toBe('The editor window reloaded.');
+  });
+
+  test('uses the per-call timeout and lets edit batches scale with their size', async () => {
+    const { bridge: sheetBridge, fake: sheetFake } = makeBridge(60_000, {
+      timeoutForTool: (tool, args) => tool === 'excel_edit' ? 30_000 + 3_000 * ((args.edits as unknown[])?.length ?? 0) : 60_000,
+    });
+    const pending = sheetBridge.call('excel_edit', { path: 'C:/tmp/a.xlsx', edits: [{}, {}] });
+    sheetFake.respond({ requestId: sheetFake.sent[0].requestId, ack: true } as OfficeAgentResponse);
+    await vi.advanceTimersByTimeAsync(35_999);
+    let settled = false;
+    void pending.then(() => { settled = true; });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(settled).toBe(false);
+    await vi.advanceTimersByTimeAsync(1);
+    const result = await pending;
+    expect(result.content[0].text).toContain('did not confirm within 36s');
+    expect(wordAgentTimeoutMs('word_edit', { edits: [{}] })).toBe(33_000);
+    expect(wordAgentTimeoutMs('word_edit', { edits: Array.from({ length: 200 }, () => ({})) })).toBe(180_000);
+    expect(wordAgentTimeoutMs('word_read', {})).toBe(60_000);
+  });
+
+  test('pauses edits after two consecutive timeouts until a confirmed call resets the streak', async () => {
+    const { bridge, fake } = makeBridge(60_000);
+    for (let index = 0; index < 2; index++) {
+      const pending = bridge.call('excel_edit', { path: 'C:/tmp/a.xlsx', edits: [{}] });
+      fake.respond({ requestId: fake.sent[index].requestId, ack: true } as OfficeAgentResponse);
+      await vi.advanceTimersByTimeAsync(60_000);
+      await pending;
+    }
+    expect(fake.sent).toHaveLength(2);
+    const paused = await bridge.call('excel_edit', { path: 'C:/tmp/a.xlsx', edits: [{}] });
+    expect(paused.isError).toBe(true);
+    expect(paused.content[0].text).toContain('timed out twice in a row');
+    expect(paused.content[0].text).toContain('ask the user');
+    expect(fake.sent).toHaveLength(2);
+    // A confirmed read for the same file clears the streak so a later edit is allowed again.
+    const read = bridge.call('excel_read', { path: 'C:/tmp/a.xlsx' });
+    fake.respond({ requestId: fake.sent[2].requestId, result: { content: [{ type: 'text', text: '{}' }] } });
+    await read;
+    bridge.call('excel_edit', { path: 'C:/tmp/a.xlsx', edits: [{}] });
+    expect(fake.sent).toHaveLength(4);
+  });
+
+  test('a word_edit timeout reports unknown per-edit outcomes and the sentinel is identity-only', async () => {
+    expect(isOfficeAgentTimeoutSentinel(OFFICE_AGENT_TIMEOUT_SENTINEL)).toBe(true);
+    expect(isOfficeAgentTimeoutSentinel({ ...OFFICE_AGENT_TIMEOUT_SENTINEL })).toBe(false);
+    const sent: OfficeAgentRequest[] = [];
+    const mainFrame = {};
+    const webContents = { mainFrame, isDestroyed: () => false, send: (_channel: string, request: OfficeAgentRequest) => { sent.push(request); } };
+    const window = { webContents, isDestroyed: () => false } as unknown as BrowserWindow;
+    const bridge = new OfficeAgentBridge({
+      getWindow: () => window, tools: ['word_read', 'word_edit'], requestChannel: 'artifact:word:agent-request',
+      timeoutMs: 60_000, editorName: 'Word', logTag: '[WordAgent]',
+    });
+    const pending = bridge.call('word_edit', { path: 'C:/tmp/a.docx', edits: [{}, {}] });
+    bridge.handleResponse(
+      { sender: webContents, senderFrame: mainFrame } as unknown as IpcMainEvent,
+      { requestId: sent[0].requestId, ack: true } as OfficeAgentResponse,
+    );
+    await vi.advanceTimersByTimeAsync(60_000);
+    const result = await pending;
+    expect(result.isError).toBe(true);
+    const payload = JSON.parse(result.content[0].text) as { unconfirmed: number; outcomes: { status: string }[] };
+    expect(payload.unconfirmed).toBe(2);
+    expect(payload.outcomes.map(outcome => outcome.status)).toEqual(['unknown', 'unknown']);
   });
 });

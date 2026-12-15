@@ -83,19 +83,23 @@ export function inspectWordPackage(bytes: Uint8Array): WordPackageInfo {
   if (!types?.includes(DOCUMENT_CONTENT_TYPE) || !xml.has('word/document.xml') || !xml.has('_rels/.rels')) {
     throw new OfficePackageException(OfficeFileError.InvalidFile, 'Not a DOCX document package');
   }
-  const readOnly = new Set<WordReadOnlyReason>();
+  // Blocking reasons keep the document read-only: the open core cannot safely write around
+  // them. Advisory reasons (revisions, comments, embedded content) are preserved by the
+  // editor and no longer lock the file; they surface as a notice instead.
+  const blocking = new Set<WordReadOnlyReason>();
+  const advisory = new Set<WordReadOnlyReason>();
   for (const name of names) {
-    if (/^_xmlsignatures\//i.test(name)) readOnly.add(WordReadOnlyReason.Signature);
-    if (/vbaProject\.bin$/i.test(name)) readOnly.add(WordReadOnlyReason.Macros);
-    if (/^word\/embeddings\//i.test(name)) readOnly.add(WordReadOnlyReason.Embedded);
+    if (/^_xmlsignatures\//i.test(name)) blocking.add(WordReadOnlyReason.Signature);
+    if (/vbaProject\.bin$/i.test(name)) blocking.add(WordReadOnlyReason.Macros);
+    if (/^word\/embeddings\//i.test(name)) advisory.add(WordReadOnlyReason.Embedded);
     if (/^word\/comments[^/]*\.xml$/i.test(name)
       && !(name === 'word/comments.xml' && isEmptyCommentPart(xml.get(name) ?? ''))) {
-      readOnly.add(WordReadOnlyReason.Comments);
+      advisory.add(WordReadOnlyReason.Comments);
     }
   }
   for (const [name, text] of xml) {
     if (!/\.xml$|\.rels$/i.test(name)) continue;
-    for (const match of text.matchAll(REVIEW_ELEMENT)) readOnly.add(REASON_BY_ELEMENT[match[1]]);
+    for (const match of text.matchAll(REVIEW_ELEMENT)) advisory.add(REASON_BY_ELEMENT[match[1]]);
     for (const match of text.matchAll(DOCUMENT_PROTECTION_ELEMENT)) {
       // Local fix (2026-11-26): a bare <w:documentProtection/> carries no enforcement attribute.
       // The element's presence is the protection declaration — treating "attribute absent" as
@@ -104,13 +108,16 @@ export function inspectWordPackage(bytes: Uint8Array): WordPackageInfo {
       const enforcement = [...xmlAttributes(match[0])]
         .find(([attribute]) => attribute.split(':').pop() === 'enforcement')?.[1].trim().toLowerCase();
       if (enforcement === undefined || !INACTIVE_PROTECTION_VALUES.has(enforcement)) {
-        readOnly.add(WordReadOnlyReason.Protection);
+        blocking.add(WordReadOnlyReason.Protection);
       }
     }
     // Linked (not embedded) resources other than hyperlinks are never fetched; keep them untouched.
     if (name.endsWith('.rels') && packageRelationships(text, name).some(relation => relation.external && !relation.type.endsWith('/hyperlink'))) {
-      readOnly.add(WordReadOnlyReason.ExternalContent);
+      blocking.add(WordReadOnlyReason.ExternalContent);
     }
   }
-  return { readOnly: [...readOnly].sort(), fonts: parseFontTable(xml.get('word/fontTable.xml')) };
+  return {
+    readOnly: [...blocking].sort(), advisory: [...advisory].sort(),
+    fonts: parseFontTable(xml.get('word/fontTable.xml')),
+  };
 }

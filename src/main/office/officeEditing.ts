@@ -61,6 +61,7 @@ export class OfficeEditing {
         tools: spec.agent.tools.map(tool => tool.name),
         requestChannel: spec.channels.AgentRequest,
         timeoutMs: spec.agent.timeoutMs,
+        timeoutForTool: spec.agent.timeoutForCall,
         editorName: spec.editorName,
         logTag: format.agentLogTag,
       });

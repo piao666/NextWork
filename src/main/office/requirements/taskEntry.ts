@@ -39,6 +39,7 @@ import type {
 } from '../../../shared/office/requirements/types';
 import { confirmationFingerprint, mergeRequirements, verifyEvidence, type VersionRelation } from './merge';
 import { parseDocxEvidence, parsePdfEvidence } from './parseAdapter';
+import { isRetryableExtractionFailure } from './parseFailure';
 import { buildReport, resolveTaskStatus, TOOL_LIMITATIONS } from './report';
 import { validateProposedRequirement, validateRequirementIds } from './validate';
 import { isVerificationStale, rulesIdentityMissing } from './verify';
@@ -189,7 +190,7 @@ export async function startTask(request: RequirementsTaskRequest): Promise<Start
         stage: RequirementsTaskStage.Extract,
         errorClass: RequirementsErrorClass.SourceUnreadable,
         message: `解析失败: ${error instanceof Error ? error.message : String(error)}`,
-        retryable: false,
+        retryable: isRetryableExtractionFailure(error),
         sourceId,
       });
     }

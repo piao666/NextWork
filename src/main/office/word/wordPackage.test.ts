@@ -33,24 +33,93 @@ describe('DOCX admission', () => {
   });
 
   test.each([
-    ['comments', WordReadOnlyReason.Comments, { 'word/comments.xml': '<w:comments xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:comment w:id="0"><w:p><w:r><w:t>Review</w:t></w:r></w:p></w:comment></w:comments>' }],
-    ['empty comment record', WordReadOnlyReason.Comments, { 'word/comments.xml': '<w:comments><w:comment w:id="0"/></w:comments>' }],
-    ['comment metadata', WordReadOnlyReason.Comments, { 'word/commentsExtended.xml': '<w15:commentsEx><w15:commentEx w15:paraId="1"/></w15:commentsEx>' }],
-    ['invalid comment XML', WordReadOnlyReason.Comments, { 'word/comments.xml': '<w:comments><w:comment></w:comments>' }],
-    ['unexpected comment root', WordReadOnlyReason.Comments, { 'word/comments.xml': '<differentRoot/>' }],
-    ['comment reference without comments part', WordReadOnlyReason.Comments, { 'word/footer2.xml': '<w:ftr><w:p><w:r><w:commentReference w:id="0"/></w:r></w:p></w:ftr>' }],
-    ['comment range without comments part', WordReadOnlyReason.Comments, { 'word/header2.xml': '<w:hdr><w:p><w:commentRangeStart w:id="0"/><w:r><w:t>Review</w:t></w:r><w:commentRangeEnd w:id="0"/></w:p></w:hdr>' }],
-    ['tracked insertion', WordReadOnlyReason.Revisions, { 'word/footer2.xml': '<w:ftr><w:p><w:ins w:id="1" w:author="A"><w:r><w:t>x</w:t></w:r></w:ins></w:p></w:ftr>' }],
-    ['tracked formatting', WordReadOnlyReason.Revisions, { 'word/footer2.xml': '<w:ftr><w:p><w:r><w:rPr><w:b/><w:rPrChange w:id="2" w:author="A"><w:rPr/></w:rPrChange></w:rPr><w:t>x</w:t></w:r></w:p></w:ftr>' }],
-    ['embedded object', WordReadOnlyReason.Embedded, { 'word/embeddings/oleObject1.bin': 'ole' }],
-    ['macros', WordReadOnlyReason.Macros, { 'word/vbaProject.bin': 'macro' }],
-    ['signatures', WordReadOnlyReason.Signature, { '_xmlsignatures/sig1.xml': '<Signature/>' }],
-    ['external image', WordReadOnlyReason.ExternalContent, { 'word/_rels/document.xml.rels': '<Relationships><Relationship TargetMode="External" Target="https://example.com/a.png" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image"/></Relationships>' }],
-    ['encoded external relationship', WordReadOnlyReason.ExternalContent, { 'word/_rels/document.xml.rels': '<r-x:Relationships xmlns:r-x="urn:test"><r-x:Relationship Target="https://example.com/a>b.png" TargetMode="&#x45;xternal" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image"/></r-x:Relationships>' }],
-    ['self-closing protection', WordReadOnlyReason.Protection, { 'word/settings.xml': '<w:settings xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:documentProtection/></w:settings>' }],
-  ])('opens %s read only instead of editing around it', async (_name, reason, parts) => {
+    ['comments', WordReadOnlyReason.Comments, 'advisory', { 'word/comments.xml': '<w:comments xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:comment w:id="0"><w:p><w:r><w:t>Review</w:t></w:r></w:p></w:comment></w:comments>' }],
+    ['empty comment record', WordReadOnlyReason.Comments, 'advisory', { 'word/comments.xml': '<w:comments><w:comment w:id="0"/></w:comments>' }],
+    ['comment metadata', WordReadOnlyReason.Comments, 'advisory', { 'word/commentsExtended.xml': '<w15:commentsEx><w15:commentEx w15:paraId="1"/></w15:commentsEx>' }],
+    ['invalid comment XML', WordReadOnlyReason.Comments, 'advisory', { 'word/comments.xml': '<w:comments><w:comment></w:comments>' }],
+    ['unexpected comment root', WordReadOnlyReason.Comments, 'advisory', { 'word/comments.xml': '<differentRoot/>' }],
+    ['comment reference without comments part', WordReadOnlyReason.Comments, 'advisory', { 'word/footer2.xml': '<w:ftr><w:p><w:r><w:commentReference w:id="0"/></w:r></w:p></w:ftr>' }],
+    ['comment range without comments part', WordReadOnlyReason.Comments, 'advisory', { 'word/header2.xml': '<w:hdr><w:p><w:commentRangeStart w:id="0"/><w:r><w:t>Review</w:t></w:r><w:commentRangeEnd w:id="0"/></w:p></w:hdr>' }],
+    ['tracked insertion', WordReadOnlyReason.Revisions, 'advisory', { 'word/footer2.xml': '<w:ftr><w:p><w:ins w:id="1" w:author="A"><w:r><w:t>x</w:t></w:r></w:ins></w:p></w:ftr>' }],
+    ['tracked formatting', WordReadOnlyReason.Revisions, 'advisory', { 'word/footer2.xml': '<w:ftr><w:p><w:r><w:rPr><w:b/><w:rPrChange w:id="2" w:author="A"><w:rPr/></w:rPrChange></w:rPr><w:t>x</w:t></w:r></w:p></w:ftr>' }],
+    ['embedded object', WordReadOnlyReason.Embedded, 'advisory', { 'word/embeddings/oleObject1.bin': 'ole' }],
+    ['macros', WordReadOnlyReason.Macros, 'blocking', { 'word/vbaProject.bin': 'macro' }],
+    ['signatures', WordReadOnlyReason.Signature, 'blocking', { '_xmlsignatures/sig1.xml': '<Signature/>' }],
+    ['external image', WordReadOnlyReason.ExternalContent, 'blocking', { 'word/_rels/document.xml.rels': '<Relationships><Relationship TargetMode="External" Target="https://example.com/a.png" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image"/></Relationships>' }],
+    ['encoded external relationship', WordReadOnlyReason.ExternalContent, 'blocking', { 'word/_rels/document.xml.rels': '<r-x:Relationships xmlns:r-x="urn:test"><r-x:Relationship Target="https://example.com/a>b.png" TargetMode="&#x45;xternal" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image"/></r-x:Relationships>' }],
+    ['self-closing protection', WordReadOnlyReason.Protection, 'blocking', { 'word/settings.xml': '<w:settings xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:documentProtection/></w:settings>' }],
+  ])('classifies %s as %s without changing its bytes', async (_name, reason, kind, parts) => {
     const bytes = await makeWordFixture('fixture', parts as Record<string, string>);
-    expect(inspectWordPackage(bytes).readOnly).toContain(reason);
+    const info = inspectWordPackage(bytes);
+    if (kind === 'blocking') {
+      expect(info.readOnly).toContain(reason);
+      expect(info.advisory).not.toContain(reason);
+    } else {
+      expect(info.readOnly).not.toContain(reason);
+      expect(info.advisory).toContain(reason);
+    }
+  });
+
+  test.each(['0', 'false', 'off', 'FALSE', 'Off'])('explicit inactive protection "%s" still opens editable', async value => {
+    const bytes = await makeWordFixture('fixture', {
+      'word/settings.xml': `<w:settings xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:documentProtection w:edit="readOnly" w:enforcement="${value}"/></w:settings>`,
+    });
+    const info = inspectWordPackage(bytes);
+    expect(info.readOnly).toEqual([]);
+    expect(info.advisory).toEqual([]);
+  });
+
+  test('tracked changes stay editable and survive opening, editing and saving', async () => {
+    const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'lobster-word-revisions-'));
+    try {
+      const parts = {
+        'word/footer2.xml': '<w:ftr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:p>'
+          + '<w:ins w:id="1" w:author="A"><w:r><w:t>new</w:t></w:r></w:ins>'
+          + '<w:del w:id="2" w:author="A"><w:r><w:delText>old</w:delText></w:r></w:del>'
+          + '</w:p></w:ftr>',
+      };
+      const tracked = await makeWordFixture('审阅中的文档', parts);
+      const info = inspectWordPackage(tracked);
+      expect(info.readOnly).toEqual([]);
+      expect(info.advisory).toEqual([WordReadOnlyReason.Revisions]);
+      const filePath = path.join(directory, 'tracked.docx');
+      await fs.writeFile(filePath, tracked);
+      const store = wordStore(directory);
+      const file = unwrap(await store.open(1, filePath));
+      expect(file.readOnly).toEqual([]);
+      expect(file.advisory).toEqual([WordReadOnlyReason.Revisions]);
+      const edited = await makeWordFixture('修订后的文档', parts);
+      const receipt = unwrap(await store.save(1, {
+        sessionId: file.sessionId, bytes: edited, baseVersion: file.version, revision: 1,
+      }));
+      expect(receipt.version).toBeTruthy();
+      expect(await fs.readFile(filePath)).toEqual(Buffer.from(edited));
+    } finally {
+      await fs.rm(directory, { recursive: true, force: true });
+    }
+  });
+
+  test.each([
+    ['signature', { '_xmlsignatures/sig1.xml': '<Signature/>' }],
+    ['macros', { 'word/vbaProject.bin': 'macro' }],
+    ['protection', { 'word/settings.xml': '<w:settings xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:documentProtection/></w:settings>' }],
+    ['external content', { 'word/_rels/document.xml.rels': '<Relationships><Relationship TargetMode="External" Target="https://example.com/a.png" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image"/></Relationships>' }],
+  ])('still refuses to save a snapshot containing %s', async (_name, parts) => {
+    const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'lobster-word-blocked-'));
+    try {
+      const clean = await makeWordFixture('原始文档');
+      const filePath = path.join(directory, 'blocked.docx');
+      await fs.writeFile(filePath, clean);
+      const store = wordStore(directory);
+      const file = unwrap(await store.open(1, filePath));
+      const blocked = await makeWordFixture('被阻止的编辑', parts as Record<string, string>);
+      expect(await store.save(1, {
+        sessionId: file.sessionId, bytes: blocked, baseVersion: file.version, revision: 1,
+      })).toEqual({ success: false, code: OfficeFileError.Forbidden });
+      expect(await fs.readFile(filePath)).toEqual(Buffer.from(clean));
+    } finally {
+      await fs.rm(directory, { recursive: true, force: true });
+    }
   });
 
   test('a plain generated document is fully editable', async () => {

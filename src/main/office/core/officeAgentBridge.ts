@@ -3,18 +3,27 @@ import { randomUUID } from 'node:crypto';
 import type { BrowserWindow, IpcMainEvent } from 'electron';
 
 import type { OfficeAgentRequest, OfficeAgentResponse, OfficeAgentToolResult } from '../../../shared/office/core/officeFile';
+import { WordAgentTool } from '../../../shared/office/word/wordAgent';
+import { verifyOfficeAgentToolResult } from './officeAgentWordResult';
 
 const failure = (text: string): OfficeAgentToolResult => ({ content: [{ type: 'text', text }], isError: true });
 
-function isToolResult(value: unknown): value is OfficeAgentToolResult {
-  const result = value as OfficeAgentToolResult | null;
-  return !!result && Array.isArray(result.content)
-    && result.content.every(block => block && block.type === 'text' && typeof block.text === 'string');
+export const OFFICE_AGENT_MAX_CONSECUTIVE_TIMEOUTS = 2;
+
+/** Identity sentinel for a call whose outcome is unconfirmed; JSON copies must not match. */
+export const OFFICE_AGENT_TIMEOUT_SENTINEL = Object.freeze({ kind: 'office-agent-timeout' as const });
+export function isOfficeAgentTimeoutSentinel(value: unknown): value is typeof OFFICE_AGENT_TIMEOUT_SENTINEL {
+  return value === OFFICE_AGENT_TIMEOUT_SENTINEL;
 }
 
 interface PendingCall {
   resolve: (result: OfficeAgentToolResult) => void;
   timer: ReturnType<typeof setTimeout>;
+  /** File key, used for the consecutive-timeout circuit breaker. */
+  key: string;
+  tool: string;
+  /** Edit count from the request, used to verify the per-edit outcomes the renderer reports. */
+  expectedEditCount: number;
   /** 渲染端是否已回执接管；未回执说明没有任何编辑器在监听。 */
   acked: boolean;
   ackTimer?: ReturnType<typeof setTimeout>;
@@ -35,6 +44,10 @@ export interface OfficeAgentBridgeOptions {
   /** Product name used in messages the agent reads, e.g. `Excel`. */
   editorName: string;
   logTag: string;
+  /** Per-call timeout, e.g. an edit batch scaling with its edit count. */
+  timeoutForTool?: (tool: string, args: Record<string, unknown>) => number;
+  /** Whether a tool mutates the document and should pause after repeated timeouts. */
+  isMutatingTool?: (tool: string) => boolean;
 }
 
 /**
@@ -44,6 +57,7 @@ export interface OfficeAgentBridgeOptions {
 export class OfficeAgentBridge {
   private readonly pending = new Map<string, PendingCall>();
   private readonly tools: Set<string>;
+  private readonly consecutiveTimeouts = new Map<string, number>();
 
   constructor(private readonly options: OfficeAgentBridgeOptions) {
     this.tools = new Set(options.tools);
@@ -68,17 +82,49 @@ export class OfficeAgentBridge {
     clearTimeout(call.timer);
     if (call.ackTimer) clearTimeout(call.ackTimer);
     this.pending.delete(requestId!);
-    call.resolve(isToolResult(result) ? result : failure(`The ${this.options.editorName} editor returned an invalid result.`));
+    const verified = verifyOfficeAgentToolResult(call.tool, call.expectedEditCount, result, this.options.editorName);
+    // Only a valid, non-error completion breaks the timeout streak for this file. Malformed
+    // replies, failed edits and acknowledgements leave the breaker closed.
+    if (verified.valid && verified.result.isError !== true) this.consecutiveTimeouts.delete(call.key);
+    call.resolve(verified.result);
   };
+
+  private isMutating(tool: string): boolean {
+    if (this.options.isMutatingTool) return this.options.isMutatingTool(tool);
+    return /_edit$/i.test(tool) || tool === WordAgentTool.ResolveRevisions;
+  }
+
+  private readToolName(): string {
+    return this.options.tools.find(tool => /_read$/i.test(tool)) ?? 'the read tool';
+  }
+
+  private timeoutResult(tool: string, args: Record<string, unknown>, timeoutMs: number): OfficeAgentToolResult {
+    const seconds = Math.round(timeoutMs / 1000);
+    const readTool = this.readToolName();
+    const text = `The ${this.options.editorName} editor accepted "${tool}" but did not confirm within ${seconds}s. The changes MAY OR MAY NOT have been applied. Call ${readTool} first and check whether the changes are already present before deciding what to do; do not retry the same call, because retrying an applied edit would duplicate it.`;
+    if (tool === WordAgentTool.Edit && Array.isArray(args.edits)) {
+      const outcomes = (args.edits as unknown[]).map((_, index) => ({
+        origin: { list: 0, index }, status: 'unknown', error: text,
+      }));
+      return failure(JSON.stringify({ error: text, unconfirmed: outcomes.length, outcomes }));
+    }
+    return failure(text);
+  }
 
   call(tool: string, args: Record<string, unknown>): Promise<OfficeAgentToolResult> {
     const { editorName } = this.options;
     if (!this.tools.has(tool)) return Promise.resolve(failure(`Unknown ${editorName} tool "${tool}".`));
+    const key = typeof args.path === 'string' ? args.path.trim() : '';
+    const expectedEditCount = tool === WordAgentTool.Edit && Array.isArray(args.edits) ? args.edits.length : 0;
+    if (this.isMutating(tool) && (this.consecutiveTimeouts.get(key) ?? 0) >= OFFICE_AGENT_MAX_CONSECUTIVE_TIMEOUTS) {
+      return Promise.resolve(failure(`The ${editorName} editor timed out twice in a row for this file, so further edits are paused. Call ${this.readToolName()} to check the document and ask the user how to continue before trying another edit.`));
+    }
     const window = this.options.getWindow();
     if (!window || window.isDestroyed() || window.webContents.isDestroyed()) {
       return Promise.resolve(failure(`KoniKoni's main window is not open, so the ${editorName} editor is unavailable.`));
     }
     const requestId = randomUUID();
+    const timeoutMs = Math.max(0, this.options.timeoutForTool?.(tool, args) ?? this.options.timeoutMs);
     return new Promise(resolve => {
       const settle = (result: OfficeAgentToolResult): void => {
         const call = this.pending.get(requestId);
@@ -89,9 +135,11 @@ export class OfficeAgentBridge {
         resolve(result);
       };
       const timer = setTimeout(() => {
-        console.warn(`${this.options.logTag} Tool ${tool} timed out after ${this.options.timeoutMs}ms`);
-        settle(failure(`The ${editorName} editor accepted "${tool}" but did not finish within ${Math.round(this.options.timeoutMs / 1000)}s. Do not retry the same call. Read or edit the file with the office skills instead (openpyxl / SheetJS for spreadsheets, the docx skill for Word), and tell the user the in-app editor did not respond.`));
-      }, this.options.timeoutMs);
+        const failures = (this.consecutiveTimeouts.get(key) ?? 0) + 1;
+        this.consecutiveTimeouts.set(key, failures);
+        console.warn(`${this.options.logTag} Tool ${tool} timed out after ${timeoutMs}ms (${failures} consecutive)`);
+        settle(this.timeoutResult(tool, args, timeoutMs));
+      }, timeoutMs);
       // 没有任何编辑器接管时快速失败：否则模型每次都白等满 timeoutMs（实测 5×60s）。
       const ackTimer = setTimeout(() => {
         const call = this.pending.get(requestId);
@@ -99,7 +147,7 @@ export class OfficeAgentBridge {
         console.warn(`${this.options.logTag} Tool ${tool} got no editor acknowledgement within ${ACK_TIMEOUT_MS}ms`);
         settle(failure(`No ${editorName} editor is handling this file, so "${tool}" cannot run. This is not a size or loading problem — retrying will fail the same way. Ask the user to open the file in the NextWork ${editorName} editor, or work on it with the office skills instead (openpyxl / SheetJS for spreadsheets, the docx skill for Word). Do not hand-edit the OOXML zip.`));
       }, ACK_TIMEOUT_MS);
-      this.pending.set(requestId, { resolve, timer, acked: false, ackTimer });
+      this.pending.set(requestId, { resolve, timer, key, tool, expectedEditCount, acked: false, ackTimer });
       window.webContents.send(this.options.requestChannel, { requestId, tool, args } satisfies OfficeAgentRequest);
     });
   }

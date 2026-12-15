@@ -27,12 +27,6 @@ export interface WordPackageInfo extends OfficePackageInfo<WordReadOnlyReason> {
   fonts: WordDocumentFontDecl[];
 }
 
-/**
- * The current Word engine parses and lays out the entire package on the renderer thread. Larger
- * documents use the lazy read-only preview instead, avoiding the renderer freeze seen in testing.
- */
-export const WORD_EDIT_SAFE_MAX_BYTES = 2 * 1024 * 1024;
-
 export const WORD_PACKAGE_LIMITS: OfficePackageLimits = {
   maxFileBytes: 25 * 1024 * 1024,
   maxExpandedBytes: 100 * 1024 * 1024,
