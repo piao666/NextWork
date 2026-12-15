@@ -16,6 +16,7 @@ import { isWordEditorReadyForEditing } from './wordEditingReadiness';
 import { createWordFontResolver, prepareWordLayout, type WordFontReportEntry } from './wordFonts';
 import { prepareWordImage, WordImageError } from './wordImages';
 import { insertPictureAtCaret, insertTableAtCaret, type MissedPicture, missedPicture, selectMissedPicture } from './wordInsertion';
+import { WORD_EDITOR_MODULES, wordReviewAvailable } from './wordReviewCapability';
 
 const EDITOR_MODE = { Edit: 'edit', View: 'view' } as const;
 /** How `getEditingMode()` names the viewing mode set through `EDITOR_MODE.View`. */
@@ -143,6 +144,8 @@ export class WordEditorSession extends OfficeEditorSession<WordPackageInfo> {
     if (!this.editor) {
       this.editor = createDocxEditor({
         container: this.host, mode: EDITOR_MODE.View, zoomMode: 'auto',
+        // This build registers no optional modules, so tracked edits are unavailable.
+        modules: WORD_EDITOR_MODULES,
         // Resolved per load from the families the parsed document names; see wordFonts.ts.
         fonts: createWordFontResolver({
           api: wordBridge(),
@@ -265,6 +268,11 @@ export class WordEditorSession extends OfficeEditorSession<WordPackageInfo> {
       this.automationEditor = this.editor;
     }
     return operation(this.automationHost);
+  }
+
+  /** Whether the modules registered with the live editor provide review capability. */
+  supportsTrackedChanges(): boolean {
+    return wordReviewAvailable();
   }
 
   ownsRevision(id: string): boolean {

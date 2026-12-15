@@ -2,6 +2,7 @@ import type { BrowserWindow, IpcMainEvent } from 'electron';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 
 import type { OfficeAgentRequest, OfficeAgentToolResult } from '../../../shared/office/core/officeFile';
+import { WORD_REVIEW_UNAVAILABLE_REASON, WORD_TRACKED_CHANGES_UNAVAILABLE_MESSAGE } from '../../../shared/office/word/wordAgent';
 import { OfficeAgentBridge, type OfficeAgentBridgeOptions } from './officeAgentBridge';
 
 const FILE = '/tmp/review.docx';
@@ -222,6 +223,22 @@ describe('main-process verification of Word edit results', () => {
       revision: 12, commits: 1, saved: false, saveProblem: 'locked by Word', error: 'Edit #2 failed.',
       message: 'Earlier outcomes may already have taken effect.', paragraphs: [{ id: 'ABCDEF01', text: 'first' }],
       total: 2, applied: 0, proposed: 1, unconfirmed: 0, failed: 1, changed: true,
+    });
+  });
+
+  test('keeps a missing-review refusal as a failed, unchanged batch with every edit explained', async () => {
+    const outcomeError = { reason: WORD_REVIEW_UNAVAILABLE_REASON, error: WORD_TRACKED_CHANGES_UNAVAILABLE_MESSAGE };
+    const result = await answerEdit({
+      error: WORD_TRACKED_CHANGES_UNAVAILABLE_MESSAGE, changed: false, applied: 0, proposed: 0, commits: 0,
+      outcomes: [outcome(0, 'error', outcomeError), outcome(1, 'error', outcomeError)],
+    }, true);
+    expect(result.isError).toBe(true);
+    expect(parsePayload(result)).toMatchObject({
+      error: WORD_TRACKED_CHANGES_UNAVAILABLE_MESSAGE, changed: false, total: 2, applied: 0, proposed: 0, unconfirmed: 0, failed: 2, commits: 0,
+      outcomes: [
+        { origin: { list: 0, index: 0 }, status: 'error', ...outcomeError },
+        { origin: { list: 0, index: 1 }, status: 'error', ...outcomeError },
+      ],
     });
   });
 });

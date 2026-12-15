@@ -4,8 +4,10 @@ import type {
 } from '@docx-editor.dev/core/automation';
 
 import {
-  WORD_AGENT_AUTHOR, WORD_EDIT_MAX_TEXT_LENGTH, WORD_READ_REVIEW_VIEW, type WordAgentRevision, WordAlignment, WordDocumentEdge, WordEditMode, type WordEditOutcome, WordEditOutcomeStatus,
-  WordEditType, WordInsertPosition, type WordRevisionAction,
+  WORD_AGENT_AUTHOR, WORD_EDIT_MAX_TEXT_LENGTH, WORD_READ_REVIEW_VIEW, WORD_RESOLVE_REVISIONS_UNAVAILABLE_MESSAGE,
+  WORD_REVIEW_UNAVAILABLE_REASON, WORD_TRACKED_CHANGES_UNAVAILABLE_MESSAGE, type WordAgentRevision, WordAlignment,
+  WordDocumentEdge, WordEditMode, type WordEditOutcome, WordEditOutcomeStatus, WordEditType, WordInsertPosition,
+  type WordRevisionAction,
 } from '../../../../shared/office/word/wordAgent';
 import { BODY_STYLE_NAME, HEADING_STYLE_NAME } from './wordStyles';
 
@@ -595,6 +597,8 @@ function orderInsertionSteps(steps: Step[], edits: WordAgentEdit[]): Step[] {
  */
 export function applyWordEdits(host: AutomationHost, request: {
   expectedRevision?: number; edits: WordAgentEdit[]; mode?: string; author?: string;
+  /** Whether the live editor registered the optional review module required by tracked mode. */
+  reviewAvailable: boolean;
   /** Paragraph ids that pending structural deletions (row, cell, paragraph mark) removed. */
   deletedParagraphIds?: ReadonlySet<string>;
 }): WordAgentEditResult {
@@ -605,6 +609,15 @@ export function applyWordEdits(host: AutomationHost, request: {
   }
   const mode = request.mode === WordEditMode.Tracked ? WordEditMode.Tracked : WordEditMode.Direct;
   const tracked = mode === WordEditMode.Tracked;
+  if (tracked && !request.reviewAvailable) {
+    return {
+      revision: host.revision(), applied: 0, proposed: 0, commits: 0, paragraphs: [], warnings: [],
+      outcomes: edits.map((_, index) => ({
+        origin: { list: 0, index }, status: WordEditOutcomeStatus.Error,
+        reason: WORD_REVIEW_UNAVAILABLE_REASON, error: WORD_TRACKED_CHANGES_UNAVAILABLE_MESSAGE,
+      })),
+    };
+  }
   const author = (request.author ?? WORD_AGENT_AUTHOR).trim();
   if (tracked && !author) throw new WordAgentError('A non-empty author is required for tracked edits.');
   const current = host.revision();
@@ -853,7 +866,10 @@ function describeRevisions(host: AutomationHost, handles: AutomationHandle[]): W
 /** Resolve only the revisions this editor session created; never touches other authors' changes. */
 export function resolveWordRevisions(host: AutomationHost, request: {
   action: WordRevisionAction; revisionIds?: readonly string[]; ownedIds: ReadonlySet<string>;
+  /** Whether the live editor registered the optional review module required to resolve revisions. */
+  reviewAvailable: boolean;
 }): WordAgentResolveResult {
+  if (!request.reviewAvailable) throw new WordAgentError(WORD_RESOLVE_REVISIONS_UNAVAILABLE_MESSAGE);
   const { handles, body } = revisionHandles(host);
   if (!handles.length) {
     if (request.revisionIds?.length) throw new WordAgentError('The requested revision does not exist or is no longer pending.');

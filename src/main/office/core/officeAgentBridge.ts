@@ -46,7 +46,7 @@ export interface OfficeAgentBridgeOptions {
   logTag: string;
   /** Per-call timeout, e.g. an edit batch scaling with its edit count. */
   timeoutForTool?: (tool: string, args: Record<string, unknown>) => number;
-  /** Whether a tool mutates the document and should pause after repeated timeouts. */
+  /** Whether a tool mutates the document: gates pausing and selects mutation timeout wording. */
   isMutatingTool?: (tool: string) => boolean;
 }
 
@@ -57,6 +57,10 @@ export interface OfficeAgentBridgeOptions {
 export class OfficeAgentBridge {
   private readonly pending = new Map<string, PendingCall>();
   private readonly tools: Set<string>;
+  /**
+   * Per-file count of acknowledged calls that reached the tool timeout, including reads.
+   * Non-mutating calls stay available; edits and resolutions pause at the limit.
+   */
   private readonly consecutiveTimeouts = new Map<string, number>();
 
   constructor(private readonly options: OfficeAgentBridgeOptions) {
@@ -101,6 +105,9 @@ export class OfficeAgentBridge {
   private timeoutResult(tool: string, args: Record<string, unknown>, timeoutMs: number): OfficeAgentToolResult {
     const seconds = Math.round(timeoutMs / 1000);
     const readTool = this.readToolName();
+    if (!this.isMutating(tool)) {
+      return failure(`The ${this.options.editorName} editor accepted "${tool}" but did not confirm within ${seconds}s. This was a read-only call, so no document changes were requested by it. You may retry this read-only call when the editor is responsive.`);
+    }
     const text = `The ${this.options.editorName} editor accepted "${tool}" but did not confirm within ${seconds}s. The changes MAY OR MAY NOT have been applied. Call ${readTool} first and check whether the changes are already present before deciding what to do; do not retry the same call, because retrying an applied edit would duplicate it.`;
     if (tool === WordAgentTool.Edit && Array.isArray(args.edits)) {
       const outcomes = (args.edits as unknown[]).map((_, index) => ({
@@ -135,6 +142,7 @@ export class OfficeAgentBridge {
         resolve(result);
       };
       const timer = setTimeout(() => {
+        // Every acknowledged timeout counts, including reads; call() gates only mutating tools.
         const failures = (this.consecutiveTimeouts.get(key) ?? 0) + 1;
         this.consecutiveTimeouts.set(key, failures);
         console.warn(`${this.options.logTag} Tool ${tool} timed out after ${timeoutMs}ms (${failures} consecutive)`);

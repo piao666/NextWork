@@ -2,9 +2,14 @@ import { createServerAutomationHost } from '@docx-editor.dev/core/automation';
 
 import { OfficeFileError } from '../../../../shared/office/core/officeFile';
 import { WORD_EDITOR } from '../../../../shared/office/editors';
-import { WORD_AGENT_AUTHOR, WordAgentTool, WordEditMode, WordRevisionAction } from '../../../../shared/office/word/wordAgent';
+import {
+  WORD_AGENT_AUTHOR, WORD_RESOLVE_REVISIONS_UNAVAILABLE_MESSAGE, WORD_REVIEW_UNAVAILABLE_REASON,
+  WORD_TRACKED_CHANGES_UNAVAILABLE_MESSAGE, WordAgentTool, WordEditMode, WordEditOutcomeStatus, WordRevisionAction,
+} from '../../../../shared/office/word/wordAgent';
 import { isWordEditSuccess } from '../../../../shared/office/word/wordEditOutcomes';
-import { agentFailure, agentReply, agentSaveOutcome, createOfficeAgentHandler, numberArg } from '../core/officeAgentRunner';
+import {
+  agentFailure, agentReply, agentSaveOutcome, createOfficeAgentHandler, numberArg, type OfficeAgentAdapter,
+} from '../core/officeAgentRunner';
 import {
   applyWordEdits, listWordRevisions, readWordDocument, resolveWordRevisions, type WordAgentEdit, WordAgentError,
 } from './wordAgentOperations';
@@ -23,7 +28,7 @@ const OPEN_FAILURE: Record<string, string> = {
   [OfficeFileError.Io]: 'The file could not be read. Check that it exists and is accessible.',
 };
 
-export const handleWordAgentRequest = createOfficeAgentHandler<WordEditorSession>({
+export const wordAgentAdapter: OfficeAgentAdapter<WordEditorSession> = {
   editor: WORD_EDITOR,
   tools: { read: WordAgentTool.Read, edit: WordAgentTool.Edit, resolve: WordAgentTool.ResolveRevisions },
   noun: 'document',
@@ -73,6 +78,15 @@ export const handleWordAgentRequest = createOfficeAgentHandler<WordEditorSession
       return agentFailure('"mode" must be "direct" or "tracked".');
     }
     const mode = args.mode === WordEditMode.Tracked ? WordEditMode.Tracked : WordEditMode.Direct;
+    if (mode === WordEditMode.Tracked && !session.supportsTrackedChanges()) {
+      return agentFailure(JSON.stringify({
+        error: WORD_TRACKED_CHANGES_UNAVAILABLE_MESSAGE, changed: false, applied: 0, proposed: 0, commits: 0,
+        outcomes: edits.map((_, index) => ({
+          origin: { list: 0, index }, status: WordEditOutcomeStatus.Error,
+          reason: WORD_REVIEW_UNAVAILABLE_REASON, error: WORD_TRACKED_CHANGES_UNAVAILABLE_MESSAGE,
+        })),
+      }, null, 2));
+    }
     const sourceBytes = await session.save();
     const deletedParagraphIds = await findStructurallyDeletedParagraphIds(sourceBytes);
     // Rehearse on a headless copy: a refusal must leave the visible document untouched.
@@ -80,7 +94,9 @@ export const handleWordAgentRequest = createOfficeAgentHandler<WordEditorSession
     if (!copy.ok) return agentFailure(`The current document could not be copied for editing (${copy.reason}).`);
     let preview;
     try {
-      preview = applyWordEdits(copy.host, { edits, mode, author: WORD_AGENT_AUTHOR, deletedParagraphIds });
+      preview = applyWordEdits(copy.host, {
+        edits, mode, author: WORD_AGENT_AUTHOR, deletedParagraphIds, reviewAvailable: session.supportsTrackedChanges(),
+      });
     } catch (error) {
       if (error instanceof WordAgentError) {
         return agentFailure(JSON.stringify({
@@ -102,6 +118,7 @@ export const handleWordAgentRequest = createOfficeAgentHandler<WordEditorSession
       if (host.revision() !== revision) throw new WordAgentError(`The user edited the document while the change was prepared. Call ${WordAgentTool.Read} again.`);
       return applyWordEdits(host, {
         edits, mode, author: WORD_AGENT_AUTHOR, deletedParagraphIds, expectedRevision: revision,
+        reviewAvailable: session.supportsTrackedChanges(),
       });
     });
     session.addOwnedRevisions(result.createdRevisionIds ?? []);
@@ -133,12 +150,15 @@ export const handleWordAgentRequest = createOfficeAgentHandler<WordEditorSession
       }
       requested = args.revisions as string[];
     }
+    if (!session.supportsTrackedChanges()) return agentFailure(WORD_RESOLVE_REVISIONS_UNAVAILABLE_MESSAGE);
     try {
       const resolved = session.withAutomation(host => {
         if (host.revision() !== revision) {
           throw new WordAgentError(`The document changed since revision ${revision}. Call ${WordAgentTool.Read} again.`);
         }
-        const result = resolveWordRevisions(host, { action, revisionIds: requested, ownedIds: session.ownedRevisions() });
+        const result = resolveWordRevisions(host, {
+          action, revisionIds: requested, ownedIds: session.ownedRevisions(), reviewAvailable: session.supportsTrackedChanges(),
+        });
         const remaining = listWordRevisions(host).map(revision => revision.id);
         return { result, remaining };
       });
@@ -152,4 +172,6 @@ export const handleWordAgentRequest = createOfficeAgentHandler<WordEditorSession
       throw error;
     }
   },
-});
+};
+
+export const handleWordAgentRequest = createOfficeAgentHandler(wordAgentAdapter);

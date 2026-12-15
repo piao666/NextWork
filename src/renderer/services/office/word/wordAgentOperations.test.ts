@@ -3,11 +3,25 @@ import JSZip from 'jszip';
 import { describe, expect, test } from 'vitest';
 
 import { makeWordFixture } from '../../../../../tests/fixtures/word';
-import { WordEditMode, WordEditOutcomeStatus, WordRevisionAction } from '../../../../shared/office/word/wordAgent';
+import {
+  WORD_RESOLVE_REVISIONS_UNAVAILABLE_MESSAGE, WORD_REVIEW_UNAVAILABLE_REASON, WORD_TRACKED_CHANGES_UNAVAILABLE_MESSAGE,
+  WordEditMode, WordEditOutcomeStatus, WordRevisionAction,
+} from '../../../../shared/office/word/wordAgent';
 import { summarizeWordEditOutcomes } from '../../../../shared/office/word/wordEditOutcomes';
 import {
-  applyWordEdits, listWordRevisions, readWordDocument, resolveWordRevisions, type WordAgentEdit,
-WordAgentError, } from './wordAgentOperations';
+  applyWordEdits as applyWithReview, listWordRevisions, readWordDocument, resolveWordRevisions as resolveWithReview,
+  type WordAgentEdit, WordAgentError,
+} from './wordAgentOperations';
+
+type ReviewOptional<T> = Omit<T, 'reviewAvailable'> & { reviewAvailable?: boolean };
+
+// These engine-semantics tests opt in explicitly; production passes the live session's capability.
+function applyWordEdits(host: AutomationHost, request: ReviewOptional<Parameters<typeof applyWithReview>[1]>): ReturnType<typeof applyWithReview> {
+  return applyWithReview(host, { ...request, reviewAvailable: request.reviewAvailable ?? true });
+}
+function resolveWordRevisions(host: AutomationHost, request: ReviewOptional<Parameters<typeof resolveWithReview>[1]>): ReturnType<typeof resolveWithReview> {
+  return resolveWithReview(host, { ...request, reviewAvailable: request.reviewAvailable ?? true });
+}
 
 async function open(parts?: Record<string, string>): Promise<AutomationHost> {
   const opened = createServerAutomationHost(await makeWordFixture('中文文档', parts));
@@ -407,5 +421,76 @@ describe('word agent tracked edits', () => {
     const inserted = xml.indexOf('CELL_INSERT');
     expect(inserted).toBeGreaterThan(0);
     expect(inserted).toBeLessThan(xml.indexOf('</w:tbl>'));
+  });
+});
+
+describe('word agent without the registered review module', () => {
+  test('refuses every tracked edit before planning, with zero commits or document changes', async () => {
+    const host = await open();
+    const p = paragraphId(host, '第一段正文');
+    const beforeXml = await documentXml(host);
+    const revision = host.revision();
+    const modeBefore = trackingModeOf(host);
+    const result = applyWordEdits(host, {
+      edits: [
+        replace(p, '第一段正文', '不应写入'),
+        { type: 'format_text', paragraph: p, bold: true },
+        { type: 'insert_paragraph', anchor: p, position: 'after', text: '不应插入' },
+      ],
+      mode: WordEditMode.Tracked, author: 'KoniKoni', reviewAvailable: false,
+    });
+    expect(result).toMatchObject({
+      revision, applied: 0, proposed: 0, commits: 0, paragraphs: [], warnings: [],
+    });
+    expect(result.outcomes).toEqual([0, 1, 2].map(index => ({
+      origin: { list: 0, index }, status: WordEditOutcomeStatus.Error,
+      reason: WORD_REVIEW_UNAVAILABLE_REASON, error: WORD_TRACKED_CHANGES_UNAVAILABLE_MESSAGE,
+    })));
+    expect(host.revision()).toBe(revision);
+    expect(await documentXml(host)).toBe(beforeXml);
+    expect(listWordRevisions(host)).toEqual([]);
+    expect(trackingModeOf(host)).toBe(modeBefore);
+  });
+
+  test('direct edits and the accepted read view still work without the review module', async () => {
+    const host = await open();
+    const p = paragraphId(host, '第一段正文');
+    const revision = host.revision();
+    const result = applyWordEdits(host, {
+      edits: [replace(p, '第一段正文', '直接写入成功')], mode: WordEditMode.Direct, reviewAvailable: false,
+    });
+    expect(result.outcomes).toEqual([{ origin: { list: 0, index: 0 }, status: WordEditOutcomeStatus.Applied }]);
+    expect(result.applied).toBe(1);
+    expect(result.commits).toBeGreaterThan(0);
+    expect(host.revision()).toBeGreaterThan(revision);
+    expect(readWordDocument(host).paragraphs.find(paragraph => paragraph.id === p)?.text).toContain('直接写入成功');
+    expect(listWordRevisions(host)).toEqual([]);
+  });
+
+  test('refuses to resolve revisions without the review module and leaves them pending', async () => {
+    const host = await open();
+    const p = paragraphId(host, '第一段正文');
+    const proposed = applyWordEdits(host, {
+      edits: [replace(p, '第一段正文', '待处理修订')], mode: WordEditMode.Tracked, author: 'KoniKoni',
+    });
+    const ids = proposed.createdRevisionIds ?? [];
+    expect(proposed.outcomes[0].status).toBe(WordEditOutcomeStatus.Proposed);
+    expect(ids.length).toBeGreaterThan(0);
+    const beforeXml = await documentXml(host);
+    const revision = host.revision();
+    const revisionsBefore = listWordRevisions(host);
+    expect(revisionsBefore.map(revision => revision.id)).toEqual(expect.arrayContaining(ids));
+    try {
+      resolveWordRevisions(host, {
+        action: WordRevisionAction.Accept, revisionIds: ids, ownedIds: new Set(ids), reviewAvailable: false,
+      });
+      throw new Error('resolve should have been refused');
+    } catch (error) {
+      expect(error).toBeInstanceOf(WordAgentError);
+      expect((error as Error).message).toBe(WORD_RESOLVE_REVISIONS_UNAVAILABLE_MESSAGE);
+    }
+    expect(host.revision()).toBe(revision);
+    expect(await documentXml(host)).toBe(beforeXml);
+    expect(listWordRevisions(host)).toEqual(revisionsBefore);
   });
 });

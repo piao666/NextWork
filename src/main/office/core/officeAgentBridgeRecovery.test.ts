@@ -129,6 +129,66 @@ describe('OfficeAgentBridge recovery boundaries (R3)', () => {
     expect(fake.sent).toHaveLength(2);
   });
 
+  test('read timeouts count toward the breaker without claiming a change was requested', async () => {
+    const { bridge, fake } = makeBridge();
+    for (let index = 0; index < 2; index++) {
+      const pending = bridge.call('word_read', { path: FILE });
+      fake.respond({ requestId: fake.sent[index].requestId, ack: true });
+      await vi.advanceTimersByTimeAsync(60_000);
+      const timedOut = await pending;
+      expect(timedOut.isError).toBe(true);
+      expect(timedOut.content[0].text).toContain('The Word editor accepted "word_read" but did not confirm within 60s.');
+      expect(timedOut.content[0].text).toContain('This was a read-only call, so no document changes were requested by it.');
+      expect(timedOut.content[0].text).not.toContain('MAY OR MAY NOT');
+      expect(timedOut.content[0].text).not.toContain('do not retry the same call');
+    }
+    expect(fake.sent).toHaveLength(2);
+
+    expect((await bridge.call('word_edit', { path: FILE, edits: [{}] })).content[0].text).toContain('timed out twice in a row');
+    expect((await bridge.call('word_resolve_revisions', { path: FILE, action: 'accept' })).content[0].text).toContain('timed out twice in a row');
+    expect(fake.sent).toHaveLength(2);
+
+    const read = bridge.call('word_read', { path: FILE });
+    expect(fake.sent).toHaveLength(3);
+    fake.respond({ requestId: fake.sent[2].requestId, result: textResult('{"paragraphs":[]}', false) });
+    expect((await read).isError).toBeUndefined();
+    const unlocked = bridge.call('word_edit', { path: FILE, edits: [{}] });
+    expect(fake.sent).toHaveLength(4);
+    fake.respond({ requestId: fake.sent[3].requestId, result: textResult('No edits were provided.') });
+    expect((await unlocked).isError).toBe(true);
+  });
+
+  test('PowerPoint pauses ppt_edit after mixed read/edit timeouts without a slides_edit tool', async () => {
+    const { bridge, fake } = makeBridge(60_000, { tools: ['ppt_read', 'ppt_edit'], editorName: 'PowerPoint', logTag: '[SlidesAgent]' });
+    const readPending = bridge.call('ppt_read', { path: '/tmp/a.pptx' });
+    fake.respond({ requestId: fake.sent[0].requestId, ack: true });
+    await vi.advanceTimersByTimeAsync(60_000);
+    const readTimeout = await readPending;
+    expect(readTimeout.content[0].text).toContain('The PowerPoint editor accepted "ppt_read" but did not confirm within 60s.');
+    expect(readTimeout.content[0].text).not.toContain('MAY OR MAY NOT');
+
+    const editPending = bridge.call('ppt_edit', { path: '/tmp/a.pptx', edits: [{}] });
+    expect(fake.sent).toHaveLength(2);
+    fake.respond({ requestId: fake.sent[1].requestId, ack: true });
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect((await editPending).content[0].text).toContain('The changes MAY OR MAY NOT have been applied.');
+
+    const paused = await bridge.call('ppt_edit', { path: '/tmp/a.pptx', edits: [{}] });
+    expect(paused.isError).toBe(true);
+    expect(paused.content[0].text).toContain('timed out twice in a row');
+    expect(paused.content[0].text).toContain('ppt_read');
+    expect(fake.sent).toHaveLength(2);
+
+    const reread = bridge.call('ppt_read', { path: '/tmp/a.pptx' });
+    expect(fake.sent).toHaveLength(3);
+    fake.respond({ requestId: fake.sent[2].requestId, result: textResult('{"slides":[]}', false) });
+    expect((await reread).isError).toBeUndefined();
+    const allowed = bridge.call('ppt_edit', { path: '/tmp/a.pptx', edits: [{}] });
+    expect(fake.sent).toHaveLength(4);
+    fake.respond({ requestId: fake.sent[3].requestId, result: textResult('No edits were provided.') });
+    expect((await allowed).isError).toBe(true);
+  });
+
   test.each([
     ['malformed plain text', textResult('all done', false)],
     ['malformed non-text content', { content: [{ type: 'image', text: 'x' }] }],

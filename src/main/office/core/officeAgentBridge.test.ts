@@ -91,9 +91,11 @@ describe('OfficeAgentBridge acknowledgement', () => {
     const result = await pending;
     expect(result.isError).toBe(true);
     expect(result.content[0].text).toContain('did not confirm within 60s');
-    expect(result.content[0].text).toContain('MAY OR MAY NOT');
-    expect(result.content[0].text).toContain('excel_read');
-    expect(result.content[0].text).toContain('do not retry the same call');
+    expect(result.content[0].text).toContain('The Excel editor accepted "excel_read" but did not confirm within 60s.');
+    expect(result.content[0].text).toContain('This was a read-only call, so no document changes were requested by it.');
+    expect(result.content[0].text).toContain('You may retry this read-only call when the editor is responsive.');
+    expect(result.content[0].text).not.toContain('MAY OR MAY NOT');
+    expect(result.content[0].text).not.toContain('do not retry the same call');
   });
 
   test('passes a normal result through after acknowledging', async () => {

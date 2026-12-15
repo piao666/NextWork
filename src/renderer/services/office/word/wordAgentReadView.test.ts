@@ -4,8 +4,21 @@ import { describe, expect, test } from 'vitest';
 
 import { makeWordFixture } from '../../../../../tests/fixtures/word';
 import { WORD_READ_REVIEW_VIEW, WordEditMode, WordEditOutcomeStatus, WordRevisionAction } from '../../../../shared/office/word/wordAgent';
-import { applyWordEdits, listWordRevisions, readWordDocument, resolveWordRevisions,type WordAgentEdit } from './wordAgentOperations';
+import {
+  applyWordEdits as applyWithReview, listWordRevisions, readWordDocument, resolveWordRevisions as resolveWithReview,
+  type WordAgentEdit,
+} from './wordAgentOperations';
 import { findStructurallyDeletedParagraphIds } from './wordStructuralRevisions';
+
+type ReviewOptional<T> = Omit<T, 'reviewAvailable'> & { reviewAvailable?: boolean };
+
+// Accepted-view semantics are engine capabilities; production enables them only when the module is registered.
+function applyWordEdits(host: AutomationHost, request: ReviewOptional<Parameters<typeof applyWithReview>[1]>): ReturnType<typeof applyWithReview> {
+  return applyWithReview(host, { ...request, reviewAvailable: request.reviewAvailable ?? true });
+}
+function resolveWordRevisions(host: AutomationHost, request: ReviewOptional<Parameters<typeof resolveWithReview>[1]>): ReturnType<typeof resolveWithReview> {
+  return resolveWithReview(host, { ...request, reviewAvailable: request.reviewAvailable ?? true });
+}
 
 async function open(parts?: Record<string, string>): Promise<AutomationHost> {
   const opened = createServerAutomationHost(await makeWordFixture('中文文档', parts));

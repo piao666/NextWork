@@ -15,6 +15,11 @@ export type WordEditMode = typeof WordEditMode[keyof typeof WordEditMode];
 export const WordRevisionAction = { Accept: 'accept', Reject: 'reject' } as const;
 export type WordRevisionAction = typeof WordRevisionAction[keyof typeof WordRevisionAction];
 
+/** Refusal reason when a tracked request needs review capability that this build does not register. */
+export const WORD_REVIEW_UNAVAILABLE_REASON = 'review-module-required' as const;
+export const WORD_TRACKED_CHANGES_UNAVAILABLE_MESSAGE = 'Tracked changes are unavailable because this build has no Word review capability. Nothing was written. Use mode "direct" to edit the document immediately.';
+export const WORD_RESOLVE_REVISIONS_UNAVAILABLE_MESSAGE = 'Resolving tracked revisions is unavailable because this build has no Word review capability. Nothing was written.';
+
 export const WordEditOutcomeStatus = {
   Applied: 'applied',
   AppliedUnmanaged: 'applied-unmanaged',
@@ -125,8 +130,8 @@ export const WORD_AGENT_TOOL_DEFINITIONS = [
     description: [
       'Apply edits to a .docx open in KoniKoni\'s Word editor. Changes appear live and save automatically.',
       'Validation and a rehearsal on a copy run before writing: if either reports a failure or conflict, nothing is written and the response says so. Once live writing starts the call is not guaranteed all-or-nothing: the engine may refuse or fail a later round after earlier edits have already committed. The result always reports per-edit outcomes; edits that ran before a later failure can remain applied or proposed, and only outcomes marked applied, applied-unmanaged or proposed took effect. After any failure or timeout, call word_read before deciding what to do; never blindly retry a batch that may have partly applied.',
-      'Set mode to "tracked" to write pending revisions that the user can accept or reject with word_resolve_revisions; the default "direct" applies edits immediately. Tracked mode supports every edit type: replace_text and set_text are proposed as tracked insertions/deletions, and formatting, paragraph and table edits produce the editor engine\'s native tracked changes. Multi-line set_text and insert_paragraph create one tracked line per paragraph. The editor\'s tracking mode is restored after the call. Undoing an edit removes the operation; it does not accept or reject a revision.',
-      'The result includes per-edit outcomes; proposed counts as success in tracked mode. Paragraphs with pending revisions are refused conservatively before writing with status skipped, reason pending-revision and a structured conflict listing those revisions; other paragraphs remain editable. The agent never accepts others\' pending revisions and never supersedes its own: resolve revisions this session created with word_resolve_revisions instead.',
+      'Use mode "direct" (the default) to apply edits immediately. Tracked mode is unavailable in this build: the Word editor has no review capability, so every tracked request is refused before anything is written. The refusal reports a per-edit error with status error, reason review-module-required and a message to use direct mode; it is never silently treated as direct.',
+      'The result includes per-edit outcomes. Paragraphs with pending revisions are refused conservatively before writing with status skipped, reason pending-revision and a structured conflict listing those revisions; other paragraphs remain eligible for direct edits. The agent never accepts others\' pending revisions and never supersedes its own pending revisions. word_resolve_revisions is also unavailable in this build and never changes the document. Undoing an edit removes the operation; it is not the same as accepting or rejecting a revision.',
       'Address paragraphs by the ids from word_read. Pass expectedRevision from word_read; if the user changed the document since, the call is refused and you must read again.',
       'Edit types: replace_text {paragraph, find, replace, occurrence?} replaces an exact phrase inside a paragraph and keeps its formatting;',
       'set_text {paragraph, text} replaces a paragraph\'s whole text; insert_paragraph {anchor: paragraph id | "start" | "end", position: "before" | "after", text, style?};',
@@ -140,7 +145,7 @@ export const WORD_AGENT_TOOL_DEFINITIONS = [
       properties: {
         path: { type: 'string', description: 'Absolute path of the .docx file.' },
         expectedRevision: { type: 'number', description: 'The revision returned by word_read.' },
-        mode: { type: 'string', enum: Object.values(WordEditMode), description: 'direct (default) applies edits immediately; tracked writes pending revisions for review.' },
+        mode: { type: 'string', enum: Object.values(WordEditMode), description: 'direct (default) applies edits immediately. Tracked mode is unavailable in this build and is refused without writing.' },
         edits: {
           type: 'array',
           minItems: 1,
@@ -185,9 +190,8 @@ export const WORD_AGENT_TOOL_DEFINITIONS = [
   {
     name: WordAgentTool.ResolveRevisions,
     description: [
-      'Accept or reject pending tracked revisions in a .docx open in KoniKoni\'s Word editor.',
-      'Revisions are identified by the ids returned in word_read (revisions[].id). Only revisions created by KoniKoni in this editor session can be resolved; pre-existing revisions from other authors are refused.',
-      'Omit revisions to resolve all pending KoniKoni revisions in this session. Returns the resolved and skipped decisions and the remaining pending count.',
+      'Resolving pending tracked revisions (accept or reject) is unavailable in this build: the Word editor has no review capability.',
+      'Every word_resolve_revisions request is refused without changing the document, whether or not revision ids are supplied. Edit with mode "direct" instead. word_read still reports pending revisions so edits can avoid those paragraphs.',
       'Undo reverses the last edit operation; it is not the same as accepting or rejecting a revision.',
     ].join(' '),
     inputSchema: {
@@ -198,7 +202,7 @@ export const WORD_AGENT_TOOL_DEFINITIONS = [
         action: { type: 'string', enum: Object.values(WordRevisionAction), description: 'accept keeps the revised content; reject restores the original content.' },
         revisions: {
           type: 'array', items: { type: 'string' },
-          description: 'Revision ids from word_read. Omit to resolve all pending KoniKoni revisions in this session.',
+          description: 'Revision ids from word_read. In this build the request is refused before these are used.',
         },
       },
       required: ['path', 'action'],
