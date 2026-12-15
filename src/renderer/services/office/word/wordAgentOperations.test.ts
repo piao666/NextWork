@@ -327,6 +327,7 @@ describe('word agent tracked edits', () => {
       conflict: { reason: 'pending-revision', revisions: revisionsBefore },
     });
     expect(second.outcomes[0].error).toContain('pending tracked revisions');
+    expect(second.outcomes[0].error).not.toContain('word_resolve_revisions');
     expect(second.applied + second.proposed).toBe(0);
     expect(second.commits).toBe(0);
     expect(host.revision()).toBe(revision);

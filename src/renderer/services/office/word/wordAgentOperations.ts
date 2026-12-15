@@ -339,7 +339,7 @@ function planSteps(
     if (!pendingHandles.length) return;
     throw new PendingRevisionConflict(
       `Edit #${edit + 1}: paragraph "${text}" has pending tracked revisions, so this target was not modified. `
-      + 'Resolve revisions created in this session with word_resolve_revisions, or edit another paragraph.',
+      + 'This build does not offer revision accept or reject; tell the user about the pending revisions and edit another paragraph instead.',
       describeRevisions(host, pendingHandles),
     );
   };
