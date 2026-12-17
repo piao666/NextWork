@@ -7,31 +7,37 @@ license: Complete terms in LICENSE.txt
 
 # XLSX creation, editing, and analysis
 
-> **路径优先级**：**改已有 xlsx 的首选是 zip 级保 part 直改**
-> （解包→只改目标 sheet XML→原字节复制其余 part→打包→门禁），不是编辑器 MCP。
-> 编辑器/COM 路线在多任务并发下会因共享实例争用反复崩溃；zip 级方案无 COM 依赖、
-> 天然保真。编辑器 MCP 仅在用户明确开着该工作簿要求就地编辑、且确认无并发任务时
-> 使用；超时一次即降级，不重试。
-> <!-- 依据：实测对比曾出现「编辑器路线单任务反复崩溃 vs zip 级零崩溃」，
->      具体时长与次数属该次环境特有，不作为通用阈值。 -->
+> **路径优先级（证据受限，勿扩大承诺）**：`excel_read → excel_edit` **不是所有已有 XLSX 的通用首选**，也不承诺全簿格式、图表或未触碰内容无退化。目标打包 App 的 Excel 端到端尚未验收；现有 `excel-validation` 证据仅来自真实仓库的 Univer headless 引擎/tracker/exporter，不能冒充目标打包宿主验收。仅在**简单、独立的数值／公式／基础格式**改动（不涉及图表数据源、公式驱动图表缓存或未验收结构），且 `excel_read` 实际可编辑接管、目标操作在 `excel_edit` 真实枚举内时，才可选用 live；必须按实际返回并读回核对，不把 headless 证据写成打包验收。仅符合通道规则且本可且本应尝试 live、却因非保护性原因无法由 live 完成同一目标时，才叫 **allowed fallback**；成功 live 自动保存与按规则选择的 **planned 文件级**正常命名输出均不标 fallback。文件级写代码前先探查，WPS 私有图片保护红线不变；并发／共享实例占用仍是真风险，遇 in-use／busy／超时按真实错误核对，不盲重试。
+>
+> **已知图表限制（仅有 Univer headless 证据）**：现有 `excel-validation` 的 headless 复现中，改被图表引用的数据或公式后底层公式缓存会刷新，但三张图的 `chart*.xml` 数值缓存仍为旧值（原始 ZIP/OOXML 与 openpyxl 独立核验确认；文件保留 `fullCalcOnLoad=1`，真实 Excel/WPS 打开后是否重绘未验收）。此类任务默认走 **planned 文件级路线**，先按「改已有 xlsx（文件级路径）：先探查，再动手（强制）」探查，再选能保住图表等部件的实现，并按目标核对图表缓存／保真；没有可验证方法时如实说明限制，不得声称 live 已刷新图表。数据验证（DV）、条件格式（CF）、筛选、合并、冻结跟随等结构不承诺 live 后全部保留。仅有 headless 证据的插入行／列／重命名还发现：插入行后 DV／CF／筛选／批注及图表锚点会跟随，但冻结 `ySplit` 未随表头下移；插入列后 DV／CF／筛选跟随，但依赖列位置的 VLOOKUP 业务结果可能变化（样本 `54→华东`）、新列宽轻微取整；重命名保留主要结构，却丢失 `docProps/app.xml` 的辅助元数据。这些风险已登记，相关结构编辑默认 planned 文件级，以实际保留与业务读回为准；不能宣传为无损或所有公式结果不变。
+> <!-- 历史观察（特定环境，不构成通用首选或保证）：曾出现「编辑器路线单任务反复崩溃 vs zip 级零崩溃」，具体时长与次数属该次环境特有，不作为通用阈值；编辑通道以上面的证据受限口径与 MCP 节为准。 -->
 
 > **环境判定先跑预检（F-09，2026-12-02）**：`python "$SKILLS_ROOT/office-base/scripts/preflight.py" --json` 一次跑完解释器/模块/Node/系统工具探测，**以其 JSON 输出为准，不要自行多轮探路**；模块可用性看 `recommended_python_for`（任一解释器带该模块即可用，用对应 python 路径调用）；仅当所有解释器都缺才走替代路径，不现场 pip/npm install。
 > <!-- nextclaw-mod 2026-12-02 E3 教训：%APPDATA% 运行时缺 openpyxl ≠ 环境没有 openpyxl——
 >      安装目录 resources/python-win 才带全套业务包，旧 preflight 发现不到它，模型误降级
 >      SheetJS 丢了筛选。新 preflight 已补安装目录发现 + recommended_python_for 推荐。 -->
 
+> **先定回复形态，再选表格工具（格式闸）**：先过强制任务闸（要求提取、逐条核对、响应矩阵、合规审查等强制任务仍先走 `requirements_*`），再确认用户要的是**对话答复**还是 **XLSX 文件**，最后才判任务族。格式只决定交付载体，不决定是否必须产出文件：只要文字回复且没有文件诉求，直接在对话中回答，不创建占位 `.xlsx`；不要因为内容像表格、报表、清单、合同或演示就自动落盘。确实需要文件时按用户指定格式交付：指定 XLSX 就用 XLSX；未指定格式按跨格式规则默认 DOCX，不凭内容体裁自行推定要 XLSX。像「把这页数据整理成表格回复」这类纯文字诉求，按用户需要的对话形态处理，不自动写文件。
+
 | Task | Approach |
 |---|---|
-| **Create** or **edit** with formulas/formatting | `openpyxl` — see gotchas below |
+| **从零新建：纯数据 / 清单 / 公式**（不需要底纹、字体、冻结、列宽、表头样式、图表等版式） | `openpyxl` 或 Node 社区版 `SheetJS` 均可；按环境预检、已有依赖与任务是否需要打开即计算等选择，无需为纯数据强制安装或切换运行时。**SheetJS 社区版不支持样式、版式、图表**，有这类要求转下一行；**不得用 `XLSX.writeFile()` 覆写已有工作簿**。 |
+| **从零新建：需要样式 / 版式 / 图表**（底纹、字体、冻结、列宽行高、表头样式、图表等） | 以 `xlsxwriter` 为主：它是本技能已声明的依赖，先以 `preflight.py --json` 为准，确认当前可用且不现场安装。若预检表明当前环境确无该模块，按既有替代路径选用预检确认可用、且具备所需样式／图表写入能力的 `openpyxl` 等实现并说明限制，**不静默退回没有样式的纯重建**。`xlsxwriter` 只能创建新工作簿／新文件，**不能读取后修改已有 XLSX**。 |
+| **编辑已有 `.xlsx` / `.xlsm` 等工作簿** | **按证据边界判断，不把 live 当通用首选**：目标打包 App 端到端尚未验收（现有仅为 Univer headless 证据）。仅**简单、独立的数值／公式／基础格式**，且 `excel_read` 实际可编辑接管、`excel_edit` 目标操作在真实枚举内时，才可选用 live；按实际返回与读回核对，不承诺全簿格式／图表无退化。**改图表数据源／公式**（headless 复现已独立确认底层公式缓存刷新但图表 XML 缓存仍旧）或涉及 DV／CF／筛选／合并／冻结跟随等未验收结构时，**默认 planned 文件级路线**并验证缓存与实际保留，不声称 live 已刷新。文件级路径（含正常 planned 与仅符合规则的 allowed fallback）、用户主动选择文件级或 live 不适用时，写代码前按「改已有 xlsx（文件级路径）：先探查，再动手（强制）」跑 `xlsx_probe.py`，再按 `warnings` 选择保图实现或满足条件的 `openpyxl` 路径；`warnings` 非空禁止会丢图的全量重写。`xlsxwriter` 禁止用于改已有文件；禁止 `XLSX.writeFile()` 覆盖已有工作簿。 |
 <!-- nextclaw-mod: 2026-12-01 上游表内 pandas / markitdown 两行加探测前提：随包 python 未预装这两个包（见文首依赖口径），不得假设存在、不得现场 pip install。 -->
 | **Bulk data** in or out | `pandas` (`read_excel`, `to_excel`) — **未预装，先探测再用**；缺时改用 `openpyxl` 逐行读写 |
 | **Quick look** at a sheet | `markitdown file.xlsx` — **未预装，先探测再用**；缺时用 `openpyxl` 读回概览。`## SheetName` per sheet; reads `.xlsm` too. No cell coordinates, so don't plan edits from it |
 | **Read** a model (formulas *and* values) | two `load_workbook` passes — see gotchas |
 
-<!-- nextclaw-mod: 2026-11-27 上表「Create **or edit** → openpyxl」只对从零新建成立。
-     编辑已有 .xlsx 前先跑 `$SKILLS_ROOT/office-base/xlsx_probe.py` 探查，
-     有 WPS 私有图片（DISPIMG / xl/cellimages.xml）时 openpyxl 保存会丢图 —— 见
-     「改已有 xlsx：先探查，再动手」。 -->
+<!-- nextclaw-mod: 2026-11-27 初版；2026-12-17 随任务表拆分同步：
+     原「Create or edit → openpyxl」混合行已拆为「从零新建纯数据」「从零新建带样式」「编辑已有工作簿」三行。
+     xlsxwriter 只能从零新建，不能改已有文件；编辑已有工作簿按顶部证据受限规则判断：
+     仅简单、独立的数值／公式／基础格式且实际可编辑接管、目标操作在真实枚举内时可选用 live（excel_read → excel_edit），
+     并按实际返回与读回核对；图表数据源／公式及未验收结构默认 planned 文件级并验证缓存／保留。
+     只有选择文件级路径（openpyxl 读改写 / zip 重构 / 脚本另存等，含正常 planned 与仅符合规则的 allowed fallback）才在写代码前跑
+     `$SKILLS_ROOT/office-base/xlsx_probe.py` 探查；实际接管成功的 live 按真实返回判断，不需先解包探查，但不等于打包宿主验收。
+     文件级探查若发现 WPS 私有图片（DISPIMG / xl/cellimages.xml），openpyxl 保存会丢图 —— 见
+     「改已有 xlsx（文件级路径）：先探查，再动手（强制）」。 -->
 
 <!-- nextclaw-mod: 2026-12-01 推翻上游「openpyxl, pandas, markitdown are preinstalled — do not run pip install first」的无条件断言。
      实测：随包 python（resources/python-win/python.exe）带 openpyxl 3.1.5 / xlsxwriter 3.3.1 等 16 个业务包
@@ -57,6 +63,8 @@ license: Complete terms in LICENSE.txt
      只读本文件也知道底线。口径与 docx / pptx 统一（与 office-routing §3.1b 同源）。
      结构底线各条为既有硬条款，原文保留在各自原节，本节只汇总引用、不重复改写。 -->
 
+> **交付保真声明按作用域。** 检查项、触发时机与真实执行载体统一见 `office-base` 的「交付保真检查清单（按作用域）」，本文件不另抄一份清单。S1/S2/G/SIG 源自 DOCX 生成链路，不外推到 XLSX；XLSX 的产物本体强制渲染看图、探查与 warnings 判读、保 part／`content_assert.py --baseline`、公式重算、版式签名按本文件执行。交付说明与对话回复中的声明按 H-5 如实表述，只报告实际执行过的检查；过结构门禁不证明看过渲染观感。
+
 **风格维度可被用户显式要求覆盖；底线维度任何通道不得跌破。** 字体、字号、行距、配色等属风格维度，
 用户点名哪项就按哪项（「用户要求优先」只适用于风格维度），但字号不得低于下方底线值；
 下列底线在默认基线 / 签名 / 用户显式要求任何通道下都不得跌破：
@@ -71,7 +79,7 @@ license: Complete terms in LICENSE.txt
   - 公式不得写死值：派生列必须公式 + 分母保护——见下方「Requirements for every output」的
     「Use formulas, never hardcoded results」与「公式重算：这条路是死的」节
     （「没有 LibreOffice ≠ 可以写死值」）；
-  - 编辑既有文件不得覆盖源文件（默认另存）——见下方「不要原地覆盖用户源文件」条；
+  - 文件级脚本编辑既有文件不得直接覆盖源文件（默认另存）——见下方「不要原地覆盖用户源文件」条；在证据允许的简单独立改动范围内，经 `excel_read` → `excel_edit` 实际接管成功的 live 自动保存属正常交付，不在此限，也不标为兜底；不扩大为通用首选或全量保真承诺；
   - `media` / `cellimages` / `drawings` / `charts` 四类 part 只增不减，
     交付前必须过 `content_assert.py --baseline` 门禁。
     **完整判据与三条落地路径见「[不动原始数据](#不动原始数据-范围外-sheet-字节级不动)」节。**
@@ -83,19 +91,15 @@ license: Complete terms in LICENSE.txt
 
 ## 轮次快照纪律（多轮修改同一交付物，每轮必守）
 
-<!-- nextclaw-mod: 2026-12-01 P-2/F-14 技能侧下沉。评测 B4 实证：三轮改同一
-     xlsx，R3 改名输出后 R1/R2 交付物全盘消失（脚本无删除语句）、无快照不可回滚。
-     口径与 office-routing/SKILL.md §3.4b 同源，本节自包含——只读本技能也能看到。 -->
+<!-- nextclaw-mod: 2026-12-01 初版下沉（B4 评测：三轮改同一 xlsx，R3 改名输出后 R1/R2 交付物全盘消失、无快照不可回滚）；
+     2026-12-17 WP-04 收敛：完整规范统一见 office-base「轮次快照与历史保全（xlsx / docx / pptx）」，
+     本节不再复制四条全文，也不另立旧的 `.r<N>.bak` 命名或清理许可。保留 XLSX 另存红线与 live 非兜底边界。 -->
 
-同一会话多轮修改同一 xlsx 时：①**每轮写盘前**先把上一轮产物复制为
-`<名>.r<N>.bak`（或带轮次后缀的快照），确认复制成功再写盘——只要动了文件就先留快照，
-不论走哪条保 part 路径；`openpyxl` 保存是全量重写，写坏即不可逆；
-②本轮改名输出时，**旧名文件保留不删**（rename/move 旧件视为删除）；
-③回复中逐轮给出本轮产物与上一轮快照的路径；
-④禁止任何清理/重命名机制静默删除历史轮次交付物。
-**另存红线不变**：快照纪律不豁免「不要原地覆盖用户源文件」——默认仍另存新文件，
-用户明确要求改原文件时先备份再写（见下方对应条款），快照是轮次级追加保护，不是替代。
-反例来源：B4 评测（2026-12-01）。
+多轮修改同一工作簿时（含首次助手写盘），每个交付写盘轮前按 `office-base` 的「轮次快照与历史保全（xlsx / docx / pptx）」保留写前快照，并在回复中逐轮给出实际路径；同轮多次调用不重复编号，轮次以该节为准；轮次定义、`.r0.bak`／`.rN.bak` 命名与冲突处理、既有备份不得覆盖、历史只增不删的完整纪律以该节为唯一规范源，本节不另写一套。
+
+**另存红线不变（XLSX 专属边界）**：快照是轮次级的写前保护，不是运行时自动版本库或事务回滚，也不豁免「不要原地覆盖用户源文件」。**文件级脚本写入**默认另存新文件，快照不是直接覆盖用户原件的许可；用户明确要求文件级就地修改时，必须先备份且所用方法允许。在证据允许的简单独立改动范围内，经 `excel_read` → `excel_edit` 实际接管成功的 **live 原位自动保存**属正常交付，按真实工具结果与读回核对回报，不标 `_fallback`、不写【兜底交付】；它不扩大为所有已有工作簿的通用首选或全量保真承诺。按规则选择的 planned 文件级输出用正常文件名，也不因未用 live 而标 fallback。WPS 私有图片、保 part 与公式重算等 XLSX 专属保护不因快照或降级而放宽。
+
+<!-- 专属边界仍有效：B4 只说明不保留历史会丢交付物；它不授权文件级脚本覆盖用户原件。xlsx 的 `openpyxl` 全量重写风险与 WPS 私有图片保护仍见「不动原始数据」及「openpyxl gotchas」。 -->
 
 ## 「不动原始数据」= 范围外 sheet 字节级不动
 
@@ -121,13 +125,13 @@ license: Complete terms in LICENSE.txt
      产物却把原始数据 sheet 全量重写——浮点尾数 88.48999→88.49 等 312 处值漂移 +
      样式重排。语义"无损"不等于履约：用户说不动就是字节不动。 -->
 
-**三条落地路径，按优先级**：
+**三条落地路径（按证据范围选择，不把 live 设为通用首选）**：
 
 | # | 路径 | 何时用 |
 |---|---|---|
-| 1 | **应用内编辑器 MCP**（`lobster-excel`） | 文件已在应用内打开时（硬前提见「首选 `lobster-excel` MCP」节） |
-| 2 | **zip 级只增不改** | 原文件含私有部件、必须保住时。实现见 [`references/part-preserving.md`](references/part-preserving.md) |
-| 3 | `openpyxl` 读改写 | **仅当**探查确认无私有部件（`warnings` 为空且 drawings/charts 计数为 0） |
+| 1 | **真实 `excel_read` → `excel_edit`（live）** | 仅简单、独立的数值／公式／基础格式且实际可编辑接管、操作在真实枚举内时可选用；按真实返回并读回核对。涉及图表数据源、被图表引用的公式或未验收结构不在通用保证范围，默认 planned 文件级；headless 证据不等于目标打包 App 验收。 |
+| 2 | **zip 级只增不改（保 part 文件级实现）** | 文件级编辑已有文件且含私有部件、图表／绘图等必须保全时（含图表数据源、被图表引用的公式等 planned 改动）。先探查 `warnings` 与部件计数，再验证图表缓存和实际保留；实现见 [`references/part-preserving.md`](references/part-preserving.md) |
+| 3 | `openpyxl` 读改写（文件级） | **仅当**探查确认 `warnings` 为空且 `drawings_count`／`charts_count` 为 0；不适用于含图表工作簿或 WPS 私有图片保护。 |
 
 **唯一验证手段**：
 
@@ -136,13 +140,13 @@ license: Complete terms in LICENSE.txt
 ```
 
 四类计数只增不减 + 范围外 part 哈希一致，全过才合格。**`EXIT` 非 0 不得交付**，
-回退到路径 2 重做。可叠加 `--expect-title "首 sheet 标题片段"` 一次校验两件事。
+文件级产物应改用能保图的路径（如路径 2）重做。可叠加 `--expect-title "首 sheet 标题片段"` 一次校验两件事。
 
 **其余各节对这条判据的引用**：
-- 「改已有 xlsx：先探查，再动手」→ 判读规则里说明何时必须走路径 2
-- 「SheetJS 与 Python 的分流」→ 说明为什么编辑已有文件不能用 SheetJS
+- 「改已有 xlsx（文件级路径）：先探查，再动手（强制）」→ 判读规则里说明文件级路径何时必须走保图路径 2
+- 「SheetJS 与 Python 的分流」→ 说明从零新建与文件级实现如何选，以及已有文件为何不能用 SheetJS 全量重写
 - 「openpyxl gotchas」→ 列出 `wb.save()` 具体丢哪些部件
-- 兜底交付 → 说明降级后仍不得全量重写
+- 降级兜底交付 → 说明 XLSX 降级后仍不得全量重写丢图（见「降级兜底交付（仅 allowed fallback；XLSX 专属提示与示例）」）
 
 ### 与本节相邻但**不属于**保 part 的两条要求
 
@@ -154,7 +158,7 @@ license: Complete terms in LICENSE.txt
   见 `office-base/references/e12-bid-failures.md` 及 xlsx 相关实测记录。）
 - **「可筛选」是硬要求**：产物必须含 `<autoFilter>` 或 tableParts，交付前解包验证。
   **「用户打开 Excel 后自己点筛选」不算满足**（E3 真实误判）。SheetJS 社区版不写
-  autoFilter——兜底产物用本技能脚本补：
+  autoFilter——所得产物用本技能脚本补：
   `node "$SKILLS_ROOT/xlsx/scripts/add_autofilter.js" <in.xlsx> <out.xlsx> [--sheet 名] [--range A1:E11]`
   （该脚本内部走 zip 级只改目标 sheet、其余 part 字节不动、幂等；跑完仍须过门禁）。
 
@@ -162,18 +166,18 @@ license: Complete terms in LICENSE.txt
      「保 part 判据的一部分」。实际它们判的是「内容完整性」与「功能可用性」，
      与「字节是否不变」是三件不同的事。移为独立小节，标题写明不属于保 part。 -->
 
-## 数值/文本修复必须全 part 扫描（禁止只修当前 sheet）
+## 文件级数值/文本修复必须全 part 扫描（禁止只修当前 sheet）
 
 <!-- nextclaw-mod: 2026-12-01 P-1 教训下沉。评测 A4 实证：数值修复只扫
      slide/chart 漏 notesSlides（图表修了 14.3、备注漏 14.2）。xlsx 同口径：
      修复扫描面必须是整包。与 office-routing/SKILL.md §5.1b 同源，自包含。 -->
 
-凡修复 xlsx 中的数值/文本错误，必须扫描包内**全部** XML part：
+**文件级修复或脚本后处理** xlsx 中的数值/文本错误时，必须扫描包内**全部** XML part：
 `xl/sharedStrings.xml` + **所有** `xl/worksheets/sheet*.xml`（不能只改活动 sheet）+
 图表缓存（`xl/charts/chart*.xml` 的 `c:numCache`/`c:strCache`）+ 批注
 （`xl/comments*.xml`）。修复后对**修复后的整包**重跑 `validate.py` +
 `content_assert.py --baseline <原文件>`（保 part 门禁不豁免），并在全部 part 里
-复查旧值零残留；禁止只修可见单元格就声称「已修复」。
+复查旧值零残留；禁止只修可见单元格就声称「已修复」。经 `excel_read` → `excel_edit` 实际接管的简单 live 改动按工具逐条结果与读回核对汇报，不自动套用本节整包脚本复验，也不得据此宣称全部 part 旧值已清除；需要全包一致时按文件级路线核验并如实说明范围。
 反例来源：A4 评测（2026-12-01）。
 
 ## Requirements for every output
@@ -200,20 +204,19 @@ license: Complete terms in LICENSE.txt
 - **Follow the user's spec literally.** Exact tab names, exact column headers, and the formula they spelled out. A redesign that computes something else fails, however elegant.
 - **Document every assumption and hardcoded number** where the reader will see it — a cell comment, or an adjacent cell at a table's end. Cite a real source when one exists (`Source: Company 10-K, FY2024, Page 45, Revenue Note, [SEC EDGAR URL]`); when the number came from the user, say so plainly.
 - **A workbook *you create* for someone to fill in** needs a short legend naming which cells to edit, and one example row of realistic values showing the expected format. Never add such a row to a file you were asked to edit.
-- **不要原地覆盖用户源文件。** <!-- nextclaw-mod: 2026-11-27 实测：脚本 wb.save(PATH) 直接写回
+- **文件级脚本不要原地覆盖用户源文件。** <!-- nextclaw-mod: 2026-11-27 实测：脚本 wb.save(PATH) 直接写回
   E:\N-log\out\Q3全渠道销售分析报表.xlsx（用户原始素材），无备份、无告知。openpyxl 保存是
   全量重写，会丢它不认识的部件（WPS 的 xl/cellimages.xml、DISPIMG、部分绘图锚点）。 -->
-  默认另存到工作目录的**新文件**（`<原名>_<说明>.xlsx`）。用户明确要求改原文件时，
-  先复制一份 `<原名>.备份-<日期>.xlsx` 再写，并在回复里告知备份路径。
-  写之前先跑探查、写之后跑门禁，见「改已有 xlsx：先探查，再动手」。
+  **文件级读写**默认另存到工作目录的**新文件**（`<原名>_<说明>.xlsx`）；快照不是直接覆盖用户原件的许可。用户明确要求文件级就地修改时，先复制一份 `<原名>.备份-<日期>.xlsx` 再写，并在回复里告知备份路径；所用方法不允许就地改写时（如会丢 WPS 私有图片的全量重写）不得直接写回原件。
+  文件级脚本写之前先跑探查、写之后跑门禁，见「改已有 xlsx（文件级路径）：先探查，再动手（强制）」。
+  在证据允许的简单独立改动范围内，经 `excel_read` → `excel_edit` 实际接管成功的 live 原位自动保存属正常交付，不标 `_fallback`、不写【兜底交付】；不扩大为通用首选或全量保真承诺，也不授权文件级脚本覆盖原件。
 - **Editing an existing file: match its conventions exactly.** They override every guideline here. Find its designated input cells first — a distinct font color, fill, or shading marks them — write only there, and leave every existing formula untouched.
 - **清洗 / 筛选 / 排除行必须可审计。** <!-- nextclaw-mod: 2026-11-27 新增。事故形态：清洗时按「排除异常行」直接 dropna / 按条件 drop 掉几十行，交付只说「清洗后 998 行」，用户无从判断被排除的是真异常还是有效数据。 -->
   排除任何行**之前**，先统计每列 dtype 分布并显式报告（如 `888 float / 23 int / 4 str`），
   点明异常值（空串、`None`、混合类型列、表尾垃圾行），排除规则写进回复或单元格备注。
   不许「静默排除碰巧一致」。统计示例见「数据清洗前的类型审计」节。
-- **走兜底路径交付时，四条硬约定一并执行。** <!-- nextclaw-mod: 2026-11-30 新增。事故形态（B3）：编辑器路径失败后，模型复制上一题产物充当本题交付物，文件名、声称路径、实际内容三者不一致。兜底允许，冒充不允许。 -->
-  编辑器路径不可用而降级时，文件名须带 `_fallback`、回复首行须声明、路径须与实际落盘一致，
-  语义差距过大可拒绝交付。细则与正反例见「编辑器路径失败时的兜底交付（强制）」。
+- **仅 allowed fallback 时按规范源执行四条硬约定。** <!-- nextclaw-mod: 2026-11-30 新增（B3：编辑器路径失败后模型复制上一题产物充当本题交付物，文件名/声称路径/实际内容不一致；兜底允许，冒充不允许）；2026-12-17 WP-04 改为引用 office-base，不再本地复制四条全文。 -->
+  仅当目标属于证据允许尝试 live 的简单独立改动（非图表数据源／公式、非未验收结构、非用户主动文件级、非保护阻断），本可且本应尝试 live，却因非保护性原因确实无法由 live 完成同一目标时，才按 `office-base`「兜底交付约定（跨格式：xlsx / docx / pptx 共用；仅 allowed fallback）」执行四条硬约定；XLSX 专属注意、降级输出流程与正反例见「降级兜底交付（仅 allowed fallback；XLSX 专属提示与示例）」。图表数据源／公式、未验收结构等按规则一开始就走 planned 文件级，正常命名输出；正常 planned 文件级输出与成功 live 自动保存均不标 `_fallback`、不写【兜底交付】。
 
 ### 产物本体渲染门禁（必做，与结构校验并列）
 
@@ -283,7 +286,7 @@ license: Complete terms in LICENSE.txt
    > 导 PDF 前如需避免列被切到第二页，可设 `$wb.PageSetup.Zoom = $false;
    > $wb.PageSetup.FitToPagesWide = 1`（只改内存副本，**不要保存**，更不要改用户的源文件分页设置）。
 2. **WPS 表格 COM**（次选）：ProgID `KET.Application`，方法名同上。
-3. **Edge headless 渲染 HTML 等价预览**（兜底）：把 sheet 单元格按行列还原成 HTML 表格再截图。
+3. **Edge headless 渲染 HTML 等价预览**（第三级，非本体预览；不是交付通道的 fallback）：把 sheet 单元格按行列还原成 HTML 表格再截图。
    **这一级必须在回复里显式标注「非本体渲染」** —— 它还原的是数据网格，不还原真实行高、
    字体度量、打印分页与图片锚点，观感结论不得等同于 Excel / WPS 里的实际效果。
 
@@ -296,8 +299,8 @@ license: Complete terms in LICENSE.txt
 渲染会打开文件，因此**只渲染另存出来的新文件，不要回头去渲染用户的源文件**（源文件可能是
 WPS 私有图片包，Excel/WPS 打开时若触发自动修复会动到原文件）。
 交付回复里写清一句渲染结论，例如「已导出 3 个 sheet 并逐屏目检，修掉 A 列行高不足导致的
-文字截断后重导出」；走了兜底级就写「非本体渲染，仅供数据核对，排版仍需 Excel / WPS 打开确认」。
-**没渲染就别声称检查过观感。**
+文字截断后重导出」；只做到第三级预览就写「非本体渲染，仅供数据核对，排版仍需 Excel / WPS 打开确认」。
+**没渲染就别声称检查过观感；交付说明与回复中的声明都不得超出实际检查，按 `office-base`「交付保真检查清单（按作用域）」H-5 如实表述。**
 
 ## Recalculate (mandatory whenever the file contains formulas)
 
@@ -387,7 +390,7 @@ lone edited cell mid-row is the commonest silent error · guard denominators tha
 
 正确做法：
 
-- <!-- nextclaw-mod: 2026-12-01 原「改文件内容用 xlsx（SheetJS）」一刀切改为分流：社区版 xlsx ^0.18.5 无样式能力，编辑已有文件全量重写丢样式/公式/私有部件。 -->改文件内容按「SheetJS 与 Python 的分流」节走：纯数据从零新建可用 `xlsx`（SheetJS）；**涉及样式或编辑已有文件必须走随包 Python（openpyxl / xlsxwriter）**。两条路都不需要 Excel 运行。
+- <!-- nextclaw-mod: 2026-12-01 原「改文件内容用 xlsx（SheetJS）」一刀切改为分流：社区版 xlsx ^0.18.5 无样式能力，编辑已有文件全量重写丢样式/公式/私有部件。 -->改文件内容按「SheetJS 与 Python 的分流」节走：从零新建纯数据可用 `xlsx`（SheetJS）或 `openpyxl`；从零新建带样式以 `xlsxwriter` 为主（可用性以预检为准，缺时按技能规定的既有替代路径处理并说明）；编辑已有工作簿按顶部证据受限口径判断：仅简单、独立数值／公式／基础格式且实际可接管、目标操作在真实枚举内时可选用 live（`excel_read` → `excel_edit`）并读回核对，图表数据源／公式及未验收结构默认 planned 文件级并验证缓存／保留。选择文件级路径时才先探查再用 `openpyxl`／保 part 等实现，`xlsxwriter` 不能改已有文件。这些路径都不需要 Excel 运行。
 - 真需要 COM 时：只对你打开的那个工作簿调 `Workbook.Close()`，**绝不 `Application.Quit()`**。先用 `[Runtime.InteropServices.Marshal]::GetActiveObject('Excel.Application')` 探测，已存在实例时只操作自己的工作簿。
 - **多子代理/多任务并发期间例外**：共享实例（含 KET/WPS）会被并行会话同时操作，一方崩溃/关簿殃及另一方（E2 真实事故：0x800706BA 五连崩）。并发时改用 `New-Object -ComObject` 新建私有实例，仍只 `Close()` 自己的工作簿、不写 `Quit()`。见 office-base「并发与 COM 实例纪律」。
 
@@ -428,16 +431,16 @@ lone edited cell mid-row is the commonest silent error · guard denominators tha
 - **`markitdown` 未预装**，需要时用 openpyxl 自己读。
 - **`pandas` 不在随包依赖清单里**，用前必须按预检结果判断，缺时改走 openpyxl 逐行读写。
 
-### 改已有 xlsx：先探查，再动手（强制）
+### 改已有 xlsx（文件级路径）：先探查，再动手（强制）
 
-<!-- nextclaw-mod: 2026-11-27 新增强制条款。实测事故：WPS 表格用 DISPIMG 公式 +
+<!-- nextclaw-mod: 2026-11-27 新增强制条款；2026-12-17 限定为文件级路径。实测事故：WPS 表格用 DISPIMG 公式 +
      全局 xl/cellimages.xml 存单元格图片，openpyxl wb.save / SheetJS writeFile 全量重写后
      738 张图全部消失，图片列退化成 #NAME? / #REF!，产物直接报废。
-     这类风险**在文件里看不出来**（图片不在 cell 里，而在独立 part 中），必须先用
+     这类风险**在文件里看不出来**（图片不在 cell 里，而在独立 part 中），文件级路径必须先用
      xlsx_probe.py 探查计数，保存后再用 content_assert.py --baseline 比对，
      否则「看起来正常」的产物其实已经丢了一半内容。 -->
 
-凡**编辑 / 清洗 / 筛选已有 `.xlsx`**，第一步（写任何代码之前）必须探查。
+凡选择**文件级路径**编辑 / 清洗 / 筛选已有 `.xlsx`（例如 `openpyxl` 读改写、zip 重构、脚本另存等），第一步（写任何代码之前）必须探查。按顶部证据边界：只有简单、独立的数值／公式／基础格式且 `excel_read` 实际可编辑接管、`excel_edit` 目标操作在真实枚举内时，才可选 live 并读回核对，该 live 分支不需要先解包探查；涉及图表数据源或被图表引用的公式（图表缓存确认可能陈旧）、DV／CF／筛选／合并／冻结跟随等未验收结构、用户主动选择文件级实现，或符合规则的 allowed fallback，均进入本节。`xlsxwriter` 不能修改已有工作簿，不属于这里的编辑工具。
 
 <!-- nextclaw-mod: 2026-11-27 解释器变量沿用文末 content_assert 示例的 `"$PY"` 写法；
      若当前环境只注入了 `$PYTHON`，同义替换即可 —— 两者都指客户端默认 python-win 解释器，
@@ -452,24 +455,24 @@ lone edited cell mid-row is the commonest silent error · guard denominators tha
 `media_count` / `drawings_count` / `charts_count` / `warnings`（中文警告串数组）。
 `EXIT=0` 正常（含「有风险」，风险看 `warnings` 内容不看退出码）；`EXIT=1` 文件不可读。
 
-判读规则：
+判读规则（只用于上述文件级路径）：
 
 - **`warnings` 非空**（`dispimg_cells` > 0 或 `cellimages_part` 存在，即 WPS 私有图片）：
-  **禁止**用 `openpyxl` 的 `wb.save()` 和 SheetJS 的 `XLSX.writeFile()`，两者都是全量重写。
-  走「[不动原始数据](#不动原始数据-范围外-sheet-字节级不动)」节里的**路径 1（编辑器 MCP）**
-  或**路径 2（zip 级只增不改，实现见
-  [`references/part-preserving.md`](references/part-preserving.md)）**。
-- **`warnings` 为空**也**建议**跑门禁兜底：`drawings_count` / `charts_count` 非 0 时，
-  全量重写同样会丢绘图锚点与图表（具体丢哪些见「openpyxl gotchas」）。
-  此时可用**路径 3（`openpyxl` 读改写）**。
-- 只要动过文件，交付前必须过判据第 3 条的门禁（命令见上节）。
+  文件级路径下**禁止**用 `openpyxl` 的 `wb.save()` 和 SheetJS 的 `XLSX.writeFile()`，两者都是全量重写，会丢图。
+  若目标是证据允许的简单独立改动、`excel_read` 实际可编辑接管且目标操作在 `excel_edit` 真实枚举内，才可选 live 并按真实返回与读回核对（这不代表已验证打包宿主对 WPS 私有图片等全量保真，也不能外推到图表或未验收结构）；否则走保图的文件级路径：
+  「[不动原始数据](#不动原始数据-范围外-sheet-字节级不动)」节里的**路径 2（zip 级只增不改，实现见
+  [`references/part-preserving.md`](references/part-preserving.md)）**或同类只增不改的保图实现。
+  不能因为 `warnings` 非空就转去会丢图的 `openpyxl`／SheetJS 全量重写，也不得改用 `xlsxwriter` 改已有工作簿。
+- **`warnings` 为空**也**必须**跑门禁兜底：`drawings_count` / `charts_count` 非 0 时，
+  全量重写同样会丢绘图锚点、图表或使其缓存失真（具体丢哪些见「openpyxl gotchas」；图表缓存核对见顶部已知限制）。文件级应走能保全这些部件的路径（如路径 2 的 zip 级只增不改），并验证实际保留；**只有 `warnings` 为空且 `drawings_count`／`charts_count` 为 0 时，文件级才可用路径 3（`openpyxl` 读改写）**。
+- 凡走本节的文件级路径动了文件，交付前必须过判据第 3 条的门禁（命令见上节）。
 
-> 与既有条款的关系：本节是「不要原地覆盖用户源文件」的**前置检查**——覆盖保护防的是
-> 「写坏源文件」，本节防的是「另存的新文件已经丢内容」。两道都要过。
+> 与既有条款的关系：本节是「不要原地覆盖用户源文件」在**文件级写入**上的前置检查——覆盖保护防的是
+> 「写坏源文件」，本节防的是「另存的新文件已经丢内容」，两道都要过；证据允许且实际接管成功的 live 在限定范围内按顶部通道规则、真实返回与读回核对处理，不在此列。
 
 ### zip 级只增不改：多 sheet 编辑的保 part 实现
 
-**判据**（上一节「改已有 xlsx：先探查，再动手」已给出）：只往包里加新 part 或改目标 sheet XML，
+**判据**（上一节「改已有 xlsx（文件级路径）：先探查，再动手」已给出）：只往包里加新 part 或改目标 sheet XML，
 其余 part 字节不变。
 
 **实现代码不在本文 —— 需要动手写时读**
@@ -477,33 +480,35 @@ lone edited cell mid-row is the commonest silent error · guard denominators tha
 里面有可直接抄的 `write_package()`（含复用 `ZipInfo` 的关键点）、
 新增 sheet 必动的 9 个 part 清单、三条硬纪律与可复现的验证清单。
 
-**什么时候必须读它**：原文件含 WPS 私有部件（`xl/cellimages.xml` / DISPIMG / drawings / charts），
-而 `openpyxl` 保存会全量重写把它们丢掉时。
-只改一个 sheet 且原文件无私有部件 → **不用读**，直接用 `openpyxl`。
+**什么时候必须走保 part 文件级实现并读它**：探查显示 `warnings` 非空（WPS 私有部件，如 `xl/cellimages.xml`／DISPIMG），
+或 `warnings` 为空但 `drawings_count`／`charts_count` 非 0 时，`openpyxl` 保存的全量重写有丢失部件或使图表缓存失真的风险，
+文件级编辑必须走保 part 路径并验证实际保留。只有探查确认 `warnings` 为空且 `drawings_count`／`charts_count` 均为 0，
+文件级才可直接用 `openpyxl`（路径 3），无需为保 part 读本节；证据允许且实际接管成功的 live 按顶部证据边界处理，不套用文件级探查。
 
 > <!-- nextclaw-mod: 2026-12-04 本节原为 85 行内联实现代码，已迁至 references/part-preserving.md。
 >      理由：判据（「只增不改」）留在主文档，实现（write_package + part 清单）属细节，
 >      只在特定场景需要，通读全文时是噪声。 -->
 
 
-### 首选 `lobster-excel` MCP 工具，但它有硬前提
+### `lobster-excel` MCP（live）：证据受限的编辑通道，不是所有已有工作簿的通用首选
 
-若工具面板里有 `lobster-excel__excel_read` / `excel_*`，**优先用它**：它走应用内 Univer 编辑器，
-按字节保留原文件结构（图片、`xl/cellimages.xml`、DISPIMG、绘图锚点都不丢）。
+工具面板里出现 `lobster-excel__excel_read` / `excel_*`，不代表可以无条件走 live。工具声明自动保存、批量一次 undo、公式重算，并保留格式、图表与未触碰内容；这份保留承诺**尚未完成目标打包宿主的复杂件验收**，不能写成「已实测保留所有特性」。现有 `excel-validation` 证据仅来自真实仓库的 Univer headless 引擎/tracker/exporter，不是目标打包 App／Excel 的端到端保存、重开验收。**全局限制：目标 App 端到端尚未测试**；不得把 headless 结果冒充打包验收，也不得承诺全簿格式、图表或未触碰内容无退化。
 
-<!-- nextclaw-mod: 2026-11-27 实测事故：同一文件 excel_read 连调 5 次，
-     100% 超时 60000ms（[SheetAgent] Tool excel_read timed out）。
-     根因不是文件太大，而是 officeAgentBridge 把调用转发给渲染进程里**活着的编辑器**，
-     文件没在应用内打开就没有应答方，必然等到超时。原文档零处提及这条前提。 -->
+**可用范围（暂定有限规则）**：
 
-**硬前提：目标工作簿必须已在应用内打开、编辑器处于活动状态。** 桥接层
-（`officeAgentBridge`）把调用转发给渲染进程的编辑器，没有应答方就会一直等到 60s 超时。
+- **可选用 live**：仅简单、独立的数值／公式／基础格式改动，且 `excel_read` 实际能可编辑接管、`excel_edit` 对目标操作在真实枚举与上限内；调用后必须以真实返回为准并读回核对目标值／公式、修改是否生效及实际保留，不以「工具已列出」或 headless 通过代替核对。
+- **图表数据源／公式：默认 planned 文件级**。现有 Univer headless 复现中，改被图表引用的数据或公式后底层公式缓存虽刷新，`chart*.xml` 的缓存仍为旧值（三图均已独立核验确认；`fullCalcOnLoad=1` 是否令真实 Excel/WPS 打开后重绘尚未验收）。不要用 live 后声称图表已更新；默认走 planned 文件级路线，按探查与保 part 规则处理，并核对公式文本／结果、图表系列引用、XML 缓存及整体保真。无可验证方法时如实说明限制，不宣称已刷新或已保真。
+- **未验收结构不作 live 通用保证**：数据验证（DV）、条件格式（CF）、筛选、合并、冻结跟随等结构类别尚未完成目标宿主验收，不写入 live 通用保证；默认按 planned 文件级处理，交付前按实际保留验证（含 `content_assert.py --baseline`、相关结构与缓存核对）。若文件级也无法验证，如实说明限制。
+- **通道命名**：以上按规则选择文件级的情形一开始就是正常 **planned 文件级**，用正常文件名，不标 `_fallback`、不写【兜底交付】；实际接管成功的 live 自动保存也不是 fallback。只有属于可尝试 live 的简单独立改动、因非保护性原因确实无法由 live 完成同一目标时，才按 allowed fallback 处理。
 
-- **超时一次就不要再重试同一个文件**。它不是「文件大/还在加载」，而是没有编辑器接管。
-  反复重试只会白烧 5 分钟（本轮实测烧了 5×60s）。
-- 正确做法：要么请用户在应用内打开该工作簿后再走 MCP，要么按「改已有 xlsx：先探查，
-  再动手」降级。**但降级不豁免「[不动原始数据](#不动原始数据-范围外-sheet-字节级不动)」判据**
-  —— `warnings` 非空时仍只能走路径 1/2，且保存后必须过 `content_assert.py --baseline` 门禁。
+**接管、占用与失败处理**：
+
+`officeAgentBridge` 把调用转发给编辑器；能否接管取决于当前宿主实际状态。并发或共享实例占用是真风险，遇到 `in-use`／`busy`／超时等，以真实错误为准，先核对是否实际接管、是否已有部分写入或保存异常，再决定是否重试、请用户让编辑器接管或改走允许路径，**不盲重试**。旧环境曾观测到约 60s 超时（历史记录，非通用阈值或永久禁令）；不要为一个调用无限等待。
+
+<!-- nextclaw-mod: 历史事故记录（旧环境观测，非通用阈值/禁令）：同一文件 excel_read 曾连调 5 次，超时 60000ms（[SheetAgent] Tool excel_read timed out）；原因与 officeAgentBridge 转发到渲染进程里活着的编辑器、没有应答方有关。当前接管状态以宿主与工具真实返回为准。 -->
+
+- **失败或无法接管时**：先重新读取核对实际状态，再决定下一步；无法由 live 完成且属于允许范围的，按 planned 或 allowed fallback 的规则处理；权限／安全只读、Forbidden、强制校验拒绝等保护阻断不绕行、不伪装成 fallback。
+- **文件级保护**：无论 planned 还是 allowed fallback，写代码前按「改已有 xlsx（文件级路径）：先探查，再动手（强制）」探查；`warnings` 非空（WPS 私有图片等）时仍只能走保图路径（如 zip 级只增不改），不得转去会丢图的 `openpyxl`／SheetJS 全量重写或从零重建；保存后必须过 `content_assert.py --baseline` 并核对目标保留。局部 live 证据也不豁免 WPS 私有图片、保 part 与公式重算等交付门禁。
 - **禁止自己写 PowerShell / `System.IO.Compression` 拆 OOXML zip 改表**。那等于手工重写
   工作簿，丢样式、丢图片、丢公式缓存，且绕过下面全部读回自检 —— 本轮就是这么翻车的。
   （探查条款里的「zip 级只增不改」不是这个意思：它只改目标 sheet XML、其余 part 字节不动，
@@ -514,54 +519,31 @@ lone edited cell mid-row is the commonest silent error · guard denominators tha
 > **禁止的是 PowerShell 手搓 zip 条目或整包重新压缩**。前者其余 part 字节可证不变，
 > 后者无法证明。实现见上面「zip 级只增不改：多 sheet 编辑的保 part 实现」。
 
-### 编辑器路径失败时的兜底交付（强制）
+### 降级兜底交付（仅 allowed fallback；XLSX 专属提示与示例）
 
-<!-- nextclaw-mod: 2026-11-30 新增。真实评测事故（B3 题）：编辑器路径报
-     「No Excel editor is handling this file」后，模型用 Copy-Item 把上一题（B1，技能链路径）
-     的产物复制成本题交付物，回复里声明 N/A，但文件名、声称路径、实际内容三者互不一致 ——
-     用户拿到名为 B3 产物的文件，内容却是 B1 的副本，文件名层面零标识。
-     「兜底」本身可接受（总比不交付强），「冒充」不可接受。以下四条是硬约定，不是倡议。 -->
+<!-- nextclaw-mod: 2026-11-30 新增 B3 真实评测事故（No Excel editor is handling this file 后，模型 Copy-Item 复制 B1 产物充当 B3 交付，文件名/声称路径/实际内容互不一致）；
+     2026-12-17 WP-04 改为引用 office-base 规范源，删除四条硬约定与固定首行模板的重复全文，只保留 XLSX 专属注意、正反例与降级输出流程，避免两处规则漂移。 -->
 
-编辑器路径（`lobster-excel` MCP / 应用内 Univer 编辑器）不可用，或用尽上一节允许的
-重试与降级后仍无法在该路径产出时，**允许**改走其他链路（openpyxl 保 part、zip 级只增不改、
-从零重建等）交付。但兜底产物必须满足下列四条，缺一条即**交付不合格**。
+**规范源**：降级兜底的通道判定、四条硬约定（`_fallback` 命名与冲突处理、回复首行声明、路径字面一致、差距过大可拒绝）、固定模板与跨格式正反例，唯一以 `office-base` 的「编辑交付通道（跨格式：xlsx / docx / pptx）」C. Fallback 与「兜底交付约定（跨格式：xlsx / docx / pptx 共用；仅 allowed fallback）」为准。本节不另立标识、格式或放宽条件，只说明 XLSX 怎样按规范执行。
 
-**1. 文件名必须带 `_fallback` 标识。** 兜底产物不得占用正常交付物的文件名；
-`<原名>_fallback.<扩展名>`（如 `Q3销售分析_fallback.xlsx`）。同目录已有同名文件时
-追加序号（`_fallback-2`），不得覆盖既有产物。目的只有一个：**在文件名层面就能看出
-这不是编辑器路径的产物**，无需打开文件、无需读回复。
-禁止把兜底产物存成正常名字再用回复「补一句说明」——回复会先于文件被遗忘。
+**仅 allowed fallback**：只有目标按顶部证据口径属于可尝试 live 的简单独立数值／公式／基础格式改动（非图表数据源或被图表引用的公式、非未验收结构、非用户主动选择文件级、非保护阻断），本可且本应尝试 `excel_read` → `excel_edit` live，却因非保护性原因确实无法由 live 完成同一目标时，才按 C 的允许范围走降级；原因必须是可复核的具体事实。从零新建、按规则一开始即走 planned 的图表／未验收结构等、用户主动选择文件级，以及成功 live 自动保存，均按各自正常通道命名交付，不标 `_fallback`、不写【兜底交付】。权限／安全只读、强制校验拒绝、必需输入缺失等保护阻断按 X 处理：不写盘、不绕行、不包装成降级。B/C/X 的边界以 `office-base` 该节三条为准。
 
-**2. 回复首行必须声明。** 回复的**第一行**写清三件事：本文件非编辑器产物、实际走的是哪条
-路径、为什么降级。格式固定，不得后置到正文中段或末尾：
+**XLSX 降级输出流程（按序执行）：**
+
+1. **先判通道再留证**：按上面规范源确认属于 C 而非 B/X，记录真实的具体原因；不为凑 fallback 先调用注定失败或本不属于 live 证据范围的路径，也不对属于可尝试 live 的简单独立改动为走文件级而跳过允许的 live 尝试或直接标成降级。
+2. **保全与选路**：每个交付写盘轮前按「轮次快照与历史保全（xlsx / docx / pptx）」留快照；从稳定副本或未受污染的原件另存。文件级写前先按「改已有 xlsx（文件级路径）：先探查，再动手（强制）」跑 `xlsx_probe.py`：`warnings` 非空（WPS 私有图片等）时只能走保留这些部件的路径（如 zip 级只增不改／同类只增不改的保图实现），不得因降级改用会丢图的全量重写或从零重建；`xlsxwriter` 不能修改已有工作簿。若只能从零重建、且在结构保真（WPS 私有图片、DISPIMG、绘图锚点、公式缓存）或就地编辑语义上差距不可接受，按规范第 4 条说明取舍并拒绝交付，不硬凑。
+3. **另存并验收**：稳定副本另存为 `<原名>_fallback.<原扩展名>`，同名冲突追加 `-2`、`-3` 占新名，绝不覆盖原件、既有备份、历史或正常交付物名。写后过 `content_assert.py --baseline` 与本技能的读回／适用的版式门禁；不通过先修复或按第 4 条拒绝，不得带 FAIL 交付。
+4. **按实际声明并读回**：真实降级才在回复**第一行**按规范固定模板声明【兜底交付】与实际方式（按 office-base 枚举据实选择，如 `zip 级只增不改`、`保 part 重写`、`从零重建`、`定点 OOXML 改写`、`脚本另存新产物`），紧随实际落盘路径与可复核原因；交付前用回复中的同一路径字符串读回产物，路径逐字符一致。不得跨任务或跨产品目录复制既有产物充当本题交付物。
+
+#### XLSX 正例
 
 ```
-【兜底交付】本文件非编辑器路径产物，实际经 <保 part 重写 | zip 级只增不改 | 从零重建> 生成；
-降级原因：<编辑器桥接无应答 / 60s 超时 / 文件未在应用内打开>。
-```
-
-「降级原因」必须具体到可复核的事实，不许写「环境限制」「不可用」这类空话。
-
-**3. 路径必须字面一致。** 交付物实际落盘路径与回复中声称的路径必须**逐字符相同**。
-禁止跨任务、跨产品目录复制已有产物充当本题交付物；禁止在回复里声称
-`E:/.../B3.xlsx` 而文件实际来自 `E:/.../B1.xlsx` 的副本。交付前用同一路径字符串
-**读回一次**产物（见「校验替代」），确认存在且内容属于本题。
-
-**4. 语义差距过大时，允许拒绝交付。** 若用户要的是「在编辑器里改这个已打开的文件」，
-而兜底只能「按另一条链路重做一份」，两者在**结构保真**（WPS 私有图片、DISPIMG、
-绘图锚点、公式缓存）或**就地编辑语义**上差距不可接受时，**允许不交付文件**，
-改为说明：哪条路径不可用、为什么、有哪些选项（请用户在应用内打开后重试 /
-接受一份从零重建的近似产物 / 提供原始数据另做）。拒绝交付要说清取舍，不是静默失败。
-
-#### 正例
-
-```
-【兜底交付】本文件非编辑器路径产物，实际经 保 part 重写 生成；
-降级原因：lobster-excel 桥接无应答，excel_read 连续超时 60s，文件未在应用内打开。
+【兜底交付】本文件非编辑器 live 产物，实际经 zip 级只增不改 生成；
+降级原因：目标为简单独立数值修改且属于可尝试 live 的范围，但当前宿主 bridge 无应答（excel_read 超时）；已核对未由 live 写入，无法完成同一目标。
 交付路径：E:/N-log/out/Q3销售分析_fallback.xlsx
 ```
 
-产物即落在该路径，文件名带 `_fallback`，`content_assert.py --baseline` 已过门禁。
+产物确在该路径，文件名带 `_fallback`，已按探查 warnings 选择保图路径并过 `content_assert.py --baseline` 门禁。
 
 #### 反例（禁止复现）：复制上一份产物改名为本次交付
 
@@ -571,36 +553,32 @@ lone edited cell mid-row is the commonest silent error · guard denominators tha
 - 文件名、声称路径、实际内容三者不一致，且**文件名层面没有任何兜底标识** ——
   用户以为拿到的是 B3 产物，打开是 B1 的副本。
 
-反例的每一处都违反上面的约定：第 1 条（无 `_fallback`）、第 2 条（声明未居首）、
-第 3 条（声称路径与实际来源不一致）、第 4 条（该场景本应评估是否拒绝交付而非硬凑）。
+它同时违反 `office-base`「兜底交付约定」四条硬约定（无 `_fallback`、声明未居首、声称路径与实际来源不一致、该拒绝时硬凑），并触碰禁止跨任务复制产物的红线；不得用「补说明」「N/A」包装冒充。
 
-### SheetJS 与 Python 的分流（纯数据新建可用 Node；样式 / 编辑已有必须 Python）
+### SheetJS 与 Python 的分流（只管从零新建与文件级实现；证据允许并实际接管的 live 不在此列）
 
 <!-- nextclaw-mod: 2026-12-01 改写原标题「用 Node + SheetJS，不要用 Python」的一刀切锁死。
      事实依据：SKILLs/xlsx/package.json 只有社区版 xlsx ^0.18.5，**无样式能力**——不能写字体、
      填充、边框、数字格式、列宽行高、冻结窗格、合并单元格样式。原一刀切把模型锁死在无样式的
-     SheetJS 上，凡版式需求必然不合格。改为分流：纯数据从零新建仍可用 SheetJS（下方示例保留）；
-     凡涉及样式或编辑已有文件，必须走随包 Python + openpyxl / xlsxwriter。
+     SheetJS 上，凡版式需求必然不合格。改为分流：纯数据从零新建仍可用 SheetJS（下方示例保留）。
+     2026-12-17 随新建/编辑分流同步修订：本节只覆盖「从零新建」与「已有文件的文件级实现选择」；
+     证据允许的简单独立改动若实际经 excel_read → excel_edit 接管，live 不在此列；也不再写「编辑已有必须 Python」。
      保留 2026-11-27 的两条正确约束：本节示例只适用于从零新建；禁止 XLSX.writeFile() 覆写已有文件。 -->
 
-**分流规则（先判任务再选工具）：**
+**分流规则（只决定从零新建与文件级实现选择，不决定也不代表所有已有工作簿都走 live）：**
 
-- **从零新建纯数据工作簿**（无版式要求，只要数据网格 / 公式字符串）：可用 Node + SheetJS，见下方示例。
-- **凡涉及样式** —— 字体、填充、边框、数字格式、列宽行高、冻结窗格、合并单元格 ——
-  **必须走 Python**：**从零带样式新建用 `xlsxwriter`**；**编辑已有文件用 `openpyxl`**
-  （`load_workbook` 读改写，保既有样式与公式；WPS 私有图片风险与保 part 判据见
-  「[不动原始数据](#不动原始数据-范围外-sheet-字节级不动)」节）。两者都用**随包 python**。
-- **社区版 `xlsx` ^0.18.5（本技能 package.json 唯一依赖）无样式能力**：写不了上述任何一项。
-  用它交付带版式要求的工作簿必然不合格，不要尝试。
-- **禁止 `XLSX.writeFile()` 覆写已有文件** —— SheetJS 的保存是全量重写，丢样式 / 公式 /
-  私有部件。这是「[不动原始数据](#不动原始数据-范围外-sheet-字节级不动)」判据在 Node 侧的体现。
+- **从零新建纯数据 / 公式清单**（无版式要求，只要数据网格 / 公式字符串）：`openpyxl` 或 Node + SheetJS 均可（示例见下）；按预检结果、已有依赖与是否需要打开即计算等选择，不为纯数据强制安装或切换运行时。
+- **从零新建需要样式 / 版式 / 图表**（底纹、字体、冻结、列宽行高、表头样式、图表等）：以 `xlsxwriter` 为主——它是本技能已声明的依赖，先用 `preflight.py --json` 确认当前解释器可用，不现场安装。若预检表明当前环境确无该模块，按既有替代路径选用预检确认可用且具备所需样式／图表写入能力的 `openpyxl` 等实现，并如实说明限制；**不静默退回无样式纯重建**。`xlsxwriter` 只能创建新工作簿／新文件，**不能读取后修改已有 XLSX**。
+- **文件级编辑已有文件**：凡按顶部证据边界选择文件级实现的任务（含图表数据源／公式等默认 planned、DV／CF／筛选／合并／冻结跟随等未验收结构、live 不适用或无法完成、用户主动选择文件级），先按「改已有 xlsx（文件级路径）：先探查，再动手（强制）」跑 `xlsx_probe.py`。`warnings` 非空（WPS 私有图片等）时，文件级只能用保图路径（如 [`references/part-preserving.md`](references/part-preserving.md) 的 zip 级只增不改），不得转去 `openpyxl` 全量保存或 SheetJS 全量重写；`warnings` 为空但存在 drawings/charts 时仍须走保 part 路径并验证缓存／实际保留；只有 `warnings` 为空且 `drawings_count`／`charts_count` 为 0 时，文件级才可用 `openpyxl` 读改写（`load_workbook`）。`xlsxwriter` 不能用于改已有文件；planned 文件级用正常文件名，不因未走 live 而标 `_fallback`。
+- **社区版 `xlsx` ^0.18.5（本技能 package.json 唯一依赖）无样式能力**：写不了上述任何字体、填充、边框、数字格式、列宽行高、冻结、表头样式或图表。用它交付带版式要求的新工作簿必然不合格，不要尝试。
+- **禁止 `XLSX.writeFile()` 覆写已有文件** —— SheetJS 的保存是全量重写，丢样式 / 公式 / 私有部件。这是「[不动原始数据](#不动原始数据-范围外-sheet-字节级不动)」判据在 Node 侧的体现；从零新建的示例也必须写到新文件，不指向任何已有工作簿。
 
 > **⚠️ 限定：下方 SheetJS 示例只适用于从零新建纯数据工作簿。** <!-- nextclaw-mod: 2026-11-27 新增限定。
 >      实测依据：SheetJS 0.18.5 用 `XLSX.readFile` 读入含 `xl/cellimages.xml` 的 WPS 包，
 >      再 `XLSX.writeFile` 写出后，该 part 与整个 `xl/media/` 全部消失，DISPIMG 公式退化为
 >      `#NAME?`；样式、图表、绘图锚点同样不保留。-->
-> 编辑**已有**文件时**禁止** `XLSX.writeFile()` 全量重写。可行路径按
-> 「[不动原始数据](#不动原始数据-范围外-sheet-字节级不动)」节的三条优先级选。
+> 编辑**已有**文件时**禁止** `XLSX.writeFile()` 全量重写。文件级可行路径按顶部证据边界与
+> 「[不动原始数据](#不动原始数据-范围外-sheet-字节级不动)」节的三条落地路径选；图表数据源／公式与未验收结构按 planned 文件级处理并验证缓存／实际保留。
 
 ```js
 const XLSX = require('xlsx');
@@ -756,7 +734,7 @@ print(df.map(type).apply(lambda s: s.value_counts()).to_string())  # 逐列 dtyp
 - 验收口径：产物 drawings XML 里图片锚点为 oneCellAnchor 且带 `ext cx/cy`；
   改列宽 ±30% 后 ext 不变（2026-12-02 fixture 实测通过，见 `.dev-tmp/f07_anchor_fixture.py`）。
 - 本脚本是 zip 级只改 drawings part 的后处理，其余 part 字节不动；对含 WPS 私有图片
-  （DISPIMG/cellimages）的包同样安全，但「改已有 xlsx：先探查，再动手」节的探查与
+  （DISPIMG/cellimages）的包同样安全，但选择文件级路径时「改已有 xlsx（文件级路径）：先探查，再动手」节的探查与
   `content_assert.py --baseline` 门禁不豁免。
 
 ### 版式签名：`signatures/general-sheet.json`（QA 断言基准）

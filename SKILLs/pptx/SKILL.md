@@ -4,21 +4,28 @@ description: "Use this skill any time a .pptx or .potx file is involved in any w
 license: Complete terms in LICENSE.txt
 ---
 <!-- Modified from anthropics/skills (Apache-2.0), 2026-11-26: §4b notice of changes — (1) rewrote the pptxgenjs "preinstalled" claim for the nextclaw client; (2) marked the soffice / pdftoppm / thumbnail.py / slide_text.py paths unavailable and replaced the Visual QA chain with a degraded content+structure QA flow; (3) corrected the Dependencies section against measured runtime state; (4) annotated that the bundled Windows embeddable Python needs a sys.path bootstrap for scripts with bare imports; (5) appended the "本客户端环境约束（nextclaw 注入）" section, which is nextclaw-authored and not part of upstream. -->
-<!-- nextclaw-mod: 2026-12-01 §4b 追加更正（保留上方 2026-11-26 历史声明不删）：上述 (1) 中早期对 pptxgenjs 的改写曾写成「本机未装」，该结论已过期并于 2026-11-30 校正——pptxgenjs 4.0.1 已装在 SKILLs/pptx/node_modules，实测可用，写脚本直接 require，不要现场 npm install；上述 (2) 的「降级 QA」现口径为：渲染复核不可用时仍必须完成结构级 QA（qa_deck.py）并照常交付 PPT、在交付说明中如实注明未做视觉渲染复核，不得因无法渲染而放弃生成任务。全文统一原则见「本客户端环境约束」节首的 2026-12-01 注释。 -->
+<!-- nextclaw-mod: 2026-12-01 §4b 追加更正（保留上方 2026-11-26 历史声明不删）：上述 (1) 中早期对 pptxgenjs 的改写曾写成「本机未装」，该结论已过期并于 2026-11-30 校正——pptxgenjs 4.0.1 已装在 SKILLs/pptx/node_modules，实测可用，写脚本直接 require，不要现场 npm install；上述 (2) 的「降级 QA」现口径为：渲染复核不可用时仍必须完成结构级 QA（qa_deck.py）并照常交付 PPT、在交付说明中如实注明未做原生视觉复核，不得因无法渲染而放弃生成任务。全文统一原则见「本客户端环境约束」节首的 2026-12-01 注释。 -->
 
 # PPTX creation, editing, and analysis
 
+> **QA 触发（先读）**：`scripts/qa_deck.py` 每次交付前必跑（结构／几何／图表缓存客观门禁，有 error 须处理）；原生渲染只在客观触发时做。
+> 触发条件：用户明确要预览、截图、看图或看版式、做视觉验收；`scripts/qa_deck.py` 报 error 且需看图定位实际版面原因或确认修复效果；高风险视觉改动（改母版／主题、大面积移动布局、替换图片或图标、采用自定义设计等）需原生确认。
+> 仅首次交付不触发；未做原生渲染不得声称“视觉通过／版式已验收”，Edge（`native:false`）只是 HTML 近似、只作辅助，不能确认版式。详见 [Visual QA](#visual-qa)。
+
 > **环境判定先跑预检（F-09/F-13，2026-12-02）**：`python "$SKILLS_ROOT/office-base/scripts/preflight.py" --json` 一次跑完解释器/模块/Node require/系统工具探测，**以其 JSON 输出为准，不要自行多轮探路**；下文 Dependencies 与实测表是快照，预检输出才是当前事实。`available:false` 的项按替代路径走，不现场 pip/npm install。
+
+> **先定格式与文件诉求（强制任务闸最优先）**：先过强制任务闸（要求提取、逐条核对、响应矩阵、合规审查等强制流程），再定产物格式，最后判任务族。格式只决定交付载体，不决定是否必须产出文件：用户只要文字说明且没有文件诉求，就直接在对话中回答，不生成占位文件或 `.pptx`，不要因主题像合同、报告或演示就自动落盘；确实需要文件而用户未指定格式时默认 DOCX，用户指定了 PPTX、XLSX 或其他格式则服从指定。不得根据内容体裁自行推定用户要文件。
 
 A `.pptx` is a ZIP archive of XML files. Choose your approach by task:
 
 | Task | Approach |
 |---|---|
 | **Create** a new deck | **先跑 `scripts/build_template.js`（填 JSON，不要现写框架）** —— 见 [Parametric build](#parametric-build)；只有模板覆盖不到的版式才写 `pptxgenjs` 脚本，并仍按 [structured deck](#structured-decks) 组织 |
-| **Edit** an existing deck, or build from a template | unpack → edit `ppt/slides/slideN.xml` → zip |
-| **Read** content | `python scripts/slide_text.py deck.pptx` (one block per slide under `<!-- Slide number: N -->` markers); visual grid: `python scripts/thumbnail.py deck.pptx` — ⚠️ `slide_text.py` **只在随包运行时可跑**，`thumbnail.py` **完全不可用**；本客户端默认走纯 XML 路径，见 [本客户端环境约束](#本客户端环境约束nextclaw-注入) |
+| **Edit** an existing deck | **首选 live：`ppt_read` → `ppt_edit`** —— 内置编辑器能打开并接管、所请操作在工具真实枚举内时就地编辑并自动保存，见 [Editing existing decks and templates](#editing-existing-decks-and-templates)。只有 planned 文件级情形（用户明确要改母版／主题 XML、批量重构等内置不支持或用户主动选择的结构改动）才走解包 → 改 `ppt/slides/slideN.xml` → 重打包 |
+| **Build** a new deck from a template | 新建输出（planned 文件级）：按 [Editing existing decks and templates](#editing-existing-decks-and-templates) 的模板流程解包 → 改 XML → 重打包；从零新建仍走上面的 `build_template.js`／`pptxgenjs` 路线 |
+| **Read** content | 已有本地 `.pptx` 需要可编辑对象信息时先用 `ppt_read`（返回修订号、页号、版式、形状 id／位置／文字、表格、备注与当前选区）；不可用或只做批量文本分析时再用 `python scripts/slide_text.py deck.pptx`（仅在随包运行时可跑）或纯 XML 提取。`thumbnail.py` 在默认运行时不可用（卡点是 `soffice`，不是 Pillow），见 [本客户端环境约束](#本客户端环境约束nextclaw-注入) 与 [替代路径](#替代路径) |
 
-**交付前必跑 `scripts/qa_deck.py`**（结构 + 几何 + 图表缓存，一条命令）：见 [QA](#qa-required)。
+**交付前必跑 `scripts/qa_deck.py`**（结构 + 几何 + 图表缓存，一条命令）：见 [QA](#qa-required)。必跑的是结构／几何／图表缓存的客观门禁；是否启动原生渲染见 [Visual QA](#visual-qa)，仅首次交付不单独触发。
 
 ## Scripts
 
@@ -34,7 +41,7 @@ Paths are relative to this skill's directory. Everything else is plain Python, `
 |---|---|
 | `scripts/build_template.js` | **参数化构建模板（首选路径）**：吃一份 JSON spec，吐出整本 deck。7 种页型、字号自适应、多强调色分发、主题色写回一步到位。模型只填内容，不写坐标。见 [Parametric build](#parametric-build)。 |
 | `scripts/qa_deck.py` | **交付前一体化 QA（必跑）**：结构（schema/rels/content-types）+ 几何（越界/重叠/文本溢出/字压字/字号）+ 图表缓存值核对。输出可执行的结构化报错（第几页、哪个 shape、差多少 EMU），有 error 即非零退出。见 [QA](#qa-required)。 |
-| `scripts/render_preview.ps1` | 把 deck 渲染成预览图做「本体渲染」复核：PowerPoint COM 优先 → WPS 次选 → Edge headless 兜底（兜底会明确声明「非本体渲染」）。见 [Visual QA](#visual-qa)。 |
+| `scripts/render_preview.ps1` | 需要原生渲染复核时（按 [Visual QA](#visual-qa) 触发），在 Windows 上用 PowerShell 把 deck 渲染成预览图：PowerPoint COM 优先 → WPS COM 次选 → Edge headless 降级（Edge 为 HTML 近似，`native:false`，不能确认版式；不承诺其他平台原生可用）。 |
 | `scripts/slide_text.py deck.pptx` | Every slide's title, text, tables, chart data (scatter and bubble charts: series names only), picture alt text and speaker notes, as markdown. Reads `.potx` too. <!-- nextclaw-mod: 需要 python-pptx。默认的用户级运行时没装（ModuleNotFoundError: No module named 'pptx'）；随包 resources/python-win 里装了，实测能正常输出。都没有时改走文末的纯 XML 路径 --> |
 | `scripts/thumbnail.py deck.pptx [prefix]` | Labeled grid of every slide, for picking template layouts. `.pptx` only. Pass `prefix` — it defaults to `thumbnails`, which overwrites the grids of any other deck done in the same directory. <!-- nextclaw-mod: 2026-12-04 更正归因：卡点是 soffice（Windows 上 socket.AF_UNIX 直接崩），不是 Pillow —— PIL/fitz 实测均可用。无 soffice ⇒ 整条链不可用 --> |
 | `scripts/add_slide.py unpacked/ slide2.xml [--after slideN.xml]` | Duplicate a slide (or a `slideLayoutN.xml`) with all the package bookkeeping. Also takes a `.pptx` directly with `-o out.pptx` |
@@ -155,6 +162,10 @@ node "$SKILLS_ROOT/pptx/scripts/build_template.js" spec.json -o deck.pptx --stri
 
 **When the user explicitly asks to go below a bottom line (e.g. "body text at 6pt"): do not silently comply.** You must (1) state the risk (unreadable in projection/print), (2) offer an alternative (9pt, the minimum usable value), and (3) you may ask the user to confirm. If the user still insists after being told, note the risk explicitly in the delivery notes — never silently comply and then claim "done as requested". Font size and geometry floors are not waivable; producing an unreadable deck is itself a delivery failure.
 
+**多轮交付留证**：同一交付物（新建或已有）每个交付写盘轮前（同轮多次调用不重复编号），按 office-base《轮次快照与历史保全（xlsx / docx / pptx）》（[`../office-base/SKILL.md`](../office-base/SKILL.md)）留存同目录 `.r0.bak`／`.rN.bak` 并逐轮回报实际路径；live 自动保存、planned 文件级与允许降级均适用。此处只引规范源，不重复全文，也不以一次性 undo 替代轮次快照。
+
+**真实降级时**：仅 allowed fallback 按 office-base《兜底交付约定（跨格式：xlsx / docx / pptx 共用；仅 allowed fallback）》四条执行（`_fallback` 命名、回复首行【兜底交付】、路径字面一致可读回、差距过大可拒绝）；正常 live 与 planned 文件级不使用兜底标记，具体命名、固定格式与方式枚举以该节为准。
+
 ## Creating with pptxgenjs — gotchas
 
 <!-- nextclaw-mod: 2026-11-30 校正过期结论。上游称 preinstalled 是上游沙箱的假设；本节此前写「本机 node_modules 尚未安装它（require 会 MODULE_NOT_FOUND）」，该结论**已过期**：实测 SKILLs/pptx/node_modules 下已装 pptxgenjs 4.0.1，`require('pptxgenjs')` 返回 function，可正常 `new` 并 `writeFile`。根目录 node_modules 下也有一份。 -->
@@ -223,7 +234,33 @@ A deck built on a theme, layouts, placeholders and sections can be restyled in o
 
 ## Editing existing decks and templates
 
-Pick layouts first: `python scripts/thumbnail.py template.pptx template-thumbs` writes a labeled grid of every slide and prints the file(s) it created — `template-thumbs.jpg`, split into `template-thumbs-N.jpg` past 12 slides. **Always pass that second argument, named after the deck.** It defaults to `thumbnails`, so two decks thumbnailed in one directory silently overwrite each other's grids — the first deck's are simply gone (template analysis only — visual QA needs the full-resolution renders from `scripts/render_preview.ps1`; it only accepts `.pptx`, so copy a `.potx` to a `.pptx` name first). Use it with `slide_text.py` to map each content section onto a template slide, and vary the layouts — don't put every section on the same title-and-bullets slide.
+### 首选：live 原位编辑（`ppt_read` → `ppt_edit`）
+
+已有 `.pptx` 且本客户端内置工具可用时，**先用 `ppt_read` 读，再用 `ppt_edit` 就地编辑**，不要跳过内置直接解包 XML。`ppt_read` 打开本地 `.pptx` 并返回演示稿修订号（revision）、页尺寸（pt）、每页的页号、版式、备注与形状信息（id、name、kind、占位符角色、位置尺寸、文字、表格单元格）以及用户当前选区。`ppt_edit` 的 `expectedRevision` 取自 `ppt_read` 返回的修订号；若用户在读取后改过演示稿，该调用会被拒绝，必须重新 `ppt_read` 后再改。
+
+`ppt_edit` 实际只支持以下**十三种**编辑操作（操作名逐字取自工具枚举；不承诺枚举之外的结构操作）：
+
+- **文本**：`set_text`（替换形状文字并保留格式，换行起新段、前导 Tab 定项目符号层级）、`replace_text`（替换精确短语并保留周围格式；省略 `slide`／`shape` 时搜索全部页）、`format_text`（按短语、段落或整个形状设置粗体／斜体／下划线／删除线／颜色／字号／字体）、`format_paragraph`（段落对齐与项目符号层级）。
+- **表格与形状**：`set_table_cell`（行列从 1 起）、`set_bounds`（改位置／宽高，单位 pt）、`delete_shape`、`add_text_box`。
+- **页与备注**：`add_slide`、`duplicate_slide`、`delete_slide`、`move_slide`、`set_notes`（替换演讲者备注）。
+
+使用口径：页号从 1 起按**当前顺序**编号，形状用 `ppt_read` 返回的 id，长度单位是 pt；`edits` 数组按顺序执行，后续编辑引用的页号是前面编辑生效后的状态。图片、图表数据、批注、母版／主题 XML 等枚举外的改动不属于 `ppt_edit` 能力。
+
+**保存、撤销与保留口径（按工具声明）**：改动在编辑器中即时可见并**自动保存**；一个 `ppt_edit` 调用（含其整个 `edits` 数组）按顺序应用并算作**每批调用一次 undo／一步可撤销**；若批次中任一编辑无效，则**整批不应用**。工具声明会保留主题、版式、动画及未触碰内容；包括母版关系在内，均只按工具实际结果声明，不能升级为对任意文件、所有特性或“无条件完整保留”的保证。正常 live 原位自动保存是首选通道，不是兜底。
+
+**超时、保存异常与拒绝先核对**：工具关于“无效批次整批不应用”的声明不等同于超时或保存异常时的回滚保证。遇到超时、保存报错、结果不明或打开／编辑被拒绝，先重新 `ppt_read` 或核对实际文件与工具结果，确认哪些改动已生效、是否已保存，再决定下一步；不要假设整批回滚或原件原封不动，也不要拿“一步 undo”当多轮备份。只读、权限、安全保护等拒绝按实际报告阻断原因，不绕过、不自动清除保护，也不伪装成降级。确有非保护性限制（工具不可用、超过能力闸、允许重试后仍打开失败等）且仍能用文件级完成同一目标时，才按允许的降级路径处理，并如实报告原因、实际输出路径与验证结果；不把正常的 planned 文件级产出标成兜底。
+
+### Planned 文件级：仅限明确的结构需求或新建模板产物
+
+以下“解包 → 改 XML → 重打包”流程是 **planned 文件级**路径，不是已有演示稿的默认编辑方式。只有以下情形才使用：
+
+- 用户明确要求改**母版／主题 XML**，或需要**批量重构**（批量增删／重排页、批量改版式等）这类内置 `ppt_edit` 不支持、或用户主动选择的结构改动；
+- 生成全新文件，或基于模板构建新演示稿（见下文模板流程）；
+- 内置工具确实未提供／不可用、超过能力闸等非保护性限制，且按规则允许降级（属真实降级路径，先按上文核对现场；保护性拒绝不绕行）。
+
+不要因为 `thumbnail.py` 不可用、内置编辑器当前没打开或没有先尝试，就跳过 `ppt_read` → `ppt_edit` 直接读 XML。高风险视觉改动（改母版／主题、大面积移动布局、替换图片或图标、采用自定义设计等）按 [Visual QA](#visual-qa) 的触发条件进行原生复核。本节的模板填充与 XML 结构改动均属 planned 文件级输出；多轮改同一交付物时，每个交付写盘轮前仍按 office-base《轮次快照与历史保全（xlsx / docx / pptx）》留存并逐轮回报实际路径（见 [Delivery bottom lines](#delivery-bottom-lines-no-generation-path-may-go-below-these) 的引用）。
+
+Pick layouts first: `python scripts/thumbnail.py template.pptx template-thumbs` writes a labeled grid of every slide and prints the file(s) it created — `template-thumbs.jpg`, split into `template-thumbs-N.jpg` past 12 slides. **Always pass that second argument, named after the deck.** It defaults to `thumbnails`, so two decks thumbnailed in one directory silently overwrite each other's grids — the first deck's are simply gone (template analysis only — when native visual QA is triggered, use the full-resolution renders from `scripts/render_preview.ps1`; it only accepts `.pptx`, so copy a `.potx` to a `.pptx` name first). Use it with `slide_text.py` to map each content section onto a template slide, and vary the layouts — don't put every section on the same title-and-bullets slide.
 
 > ⚠️ **本客户端不可用（nextclaw，2026-12-04 实测更正归因）**：`thumbnail.py` 的失败点**不是 Pillow**
 > —— `PIL` 与 `fitz` 在随包运行时都可用（实测 `PIL OK` / `fitz OK`）。真正卡住的是它走
@@ -324,7 +361,7 @@ When filling in a template:
 
 **字体归属先说清楚：写进 `.pptx` 的字体名由打开它的 PowerPoint / WPS 渲染，不是由本环境渲染。**
 
-本机视觉复核走 `scripts/render_preview.ps1`，三级降级（顺序固定，脚本用 `RENDER_SUMMARY` 里的 `renderer` 字段如实报告实际走了哪一级）：
+本机原生视觉复核在触发时走 `scripts/render_preview.ps1`，三级降级（顺序固定，脚本用 `RENDER_SUMMARY` 里的 `renderer` 字段如实报告实际走了哪一级）：
 
 | 档位 | `renderer` 值 | 是否本体渲染 | 字体行为 | 溢出判定可不可信 |
 |---|---|---|---|---|
@@ -454,11 +491,11 @@ When filling in a template:
 
 ## QA (Required)
 
-Your first render usually has a few real issues — overlaps, overflow, misalignment. Find and fix those, re-render only the slides you changed, and stop。
+**只有触发了原生渲染或实际已渲染时**，才根据实际渲染图与几何报告修复发现的问题，然后只重渲染受影响页／失败项；不要为了满足仪式而渲染，也不要仅因首次交付就强制渲染。修复始终针对生成器或源文件（并重跑 `qa_deck.py` 复验），不做“看→猜→改→看”的无界循环；纯几何问题可由坐标／数值复验闭环。
 
 <!-- nextclaw-mod: 2026-11-30 重写。旧版本节只有「Content QA（导文本）+ File QA（schema）」，全是内容/结构级，
      查不到任何几何缺陷 —— 实测竞品在一道题里查出 97% 的 shape 重叠率并修复，而本客户端门禁完全没覆盖。
-     现升级为「结构 QA + 几何 QA + 本体渲染」三合一，主入口 scripts/qa_deck.py。原上游命令保留在
+     当时升级为「结构 QA + 几何 QA + 本体渲染」三合一，主入口 scripts/qa_deck.py（历史注释；现行口径以正文为准：客观门禁必跑，原生渲染按条件触发）。原上游命令保留在
      各小节 blockquote 与 references/upstream-legacy.md 第三节里供换环境参考。 -->
 
 **交付前跑这一条就够**（结构 + 几何 + 图表缓存，一次跑完）：
@@ -611,10 +648,12 @@ pptxgenjs emits chart XML PowerPoint refuses to open, and every other tool accep
      (2) 本体渲染由 render_preview.ps1 提供（PowerPoint COM 优先 / WPS 次选 / Edge headless 兜底）。
      Edge 兜底走的是 HTML 近似，**必须**声明「非本体渲染」，不能冒充 PowerPoint 真渲染。 -->
 
-视觉复核分三层，**从下往上依赖越来越弱**，任何一层都别跳过：
+视觉复核分三层，**从下往上依赖越来越弱**，但三层**不是都无条件必做**：L1 每次必跑；L2 只在客观触发条件满足或实际进行渲染时执行；L3 只在真实原生渲染后按需进行。
 
-1. **几何（代码兜底，必跑）** —— `qa_deck.py` 的 G1–G12。这一层不需要渲染，查出的是**客观错误**：越界、重叠、溢出、字压字、字号、字体合规、跨页一致性、退化框（G10）、备注↔图表数值一致性（G11）、真值复算（G12，需 `--truth`）。它覆盖了用户一眼能看出的绝大多数缺陷。<!-- nextclaw-mod: 2026-12-01 引用校正：qa_deck.py 现为 G1–G11（G7-G9 与 G10/G11 均于 2026-12-01 新增），原文只写 G1–G6 已过期 --><!-- nextclaw-mod: 2026-12-02 补 G12（真值复算，P-7）。G11 只判产物内部自洽，抓不到「错值先入真值源」；凡带百分比/比率交付须加 --truth -->
-2. **本体渲染（PowerPoint / WPS）** —— `scripts/render_preview.ps1` 把 deck 逐页渲染成 PNG。参数是**位置式**（`Path`、`OutDir`），不是 `-Deck`：
+原生渲染的触发口径（与顶部提醒一致）：用户明确要预览、截图、看图或做视觉验收；`qa_deck.py` 报 error 且需看图定位实际版面原因或确认修复效果；高风险视觉改动（改母版／主题、大面积移动布局、替换图片或图标、采用自定义设计等）需原生确认；要声称“视觉通过／版式已验收”，必须实际做过原生渲染并逐页看过。仅首次交付不触发；纯几何问题可由坐标与数值复验闭环，不强制出图。
+
+1. **几何（代码兜底，每次必跑，不依赖渲染）** —— `qa_deck.py` 的 G1–G12。这一层不需要渲染，查出的是**客观错误**：越界、重叠、溢出、字压字、字号、字体合规、跨页一致性、退化框（G10）、备注↔图表数值一致性（G11）、真值复算（G12，需 `--truth`）。它覆盖了用户一眼能看出的绝大多数缺陷。<!-- nextclaw-mod: 2026-12-01 引用校正：qa_deck.py 现为 G1–G11（G7-G9 与 G10/G11 均于 2026-12-01 新增），原文只写 G1–G6 已过期 --><!-- nextclaw-mod: 2026-12-02 补 G12（真值复算，P-7）。G11 只判产物内部自洽，抓不到「错值先入真值源」；凡带百分比/比率交付须加 --truth -->
+2. **本体渲染（PowerPoint / WPS，条件触发）** —— **仅在上述触发条件满足时执行**。`scripts/render_preview.ps1` 是 Windows PowerShell 脚本（原生路径为 PowerPoint COM，失败再试 WPS COM，二者都不可用才降级到 Edge HTML；不承诺其他平台原生可用），把 deck 逐页渲染成 PNG。参数是**位置式**（`Path`、`OutDir`），不是 `-Deck`：
 
    ```powershell
    # 省略输出目录时，默认写到产物同级的 _preview/ 子目录
@@ -629,15 +668,15 @@ pptxgenjs emits chart XML PowerPoint refuses to open, and every other tool accep
    > 报 `MissingEndCurlyBrace`）。这两条在 `office-base/scripts/render_pdf.ps1` 上实测踩过。
 
    脚本最后一行输出 `RENDER_SUMMARY {...}`，其中 `renderer` 字段是实际用的渲染器（`powerpoint-com` / `wps-com` / `edge-html`）——**先读它再下结论**。
-   - `powerpoint-com` / `wps-com` 是**本体渲染**，所见即所得，可以直接看图核对版面。
-   - `edge-html` 是**兜底近似**：只还原文字内容与顺序，**不还原版面 / 字体 / 图片 / 位置**。此时脚本 `RENDER_SUMMARY` 里的 `native: false` 会标出来，**不能**据此断言「排版没问题」，只能粗看文字是否齐全、顺序是否对。<!-- nextclaw-mod: 2026-12-01 引用校正：render_preview.ps1 实际输出的字段名是 `native`（无 nativeRender 字段），照抄旧字段名会让模型读不到降级标记 -->
+   - `powerpoint-com` / `wps-com` 是**原生本体渲染**，所见即所得，可以直接看图核对版面并据此下视觉结论。
+   - `edge-html` 是**降级近似**（`RENDER_SUMMARY` 里 `native: false`）：只还原文字内容与顺序，**不还原版面 / 字体 / 图片 / 位置**。**不能**据此断言「排版没问题」或“修复后的观感已确认”，也不能用于版式验收；只能粗看文字是否齐全、顺序是否对。<!-- nextclaw-mod: 2026-12-01 引用校正：render_preview.ps1 实际输出的字段名是 `native`（无 nativeRender 字段），照抄旧字段名会让模型读不到降级标记 -->
    - **硬规则不变**：渲染脚本**只 `Close()` 自己的文稿，绝不退出 Office 进程**（见 [硬规则](#硬规则绝不退出-office-com)）。没有 PowerPoint/WPS 时它走 Edge，不会去启动并关闭用户的 Office 实例。
-3. **人工清单（按 [Avoid](#avoid-common-mistakes) 复查）** —— 颜色对比度、同类页标题是否齐平、数字与单位有没有被拆行、模板装饰有没有错位。这些几何判据覆盖不到，需要看图 + 读生成代码。**看图用 `read` 直接读渲染出的 PNG**；`view_image` 拒收工作区路径时换 read，**严禁把 base64 手抄进工具参数**（撞单轮输出上限，E1 真实事故，见 office-base「渲染目检工具纪律」）。
+3. **人工清单（仅在真实原生渲染后按需进行）** —— 真实原生渲染出 PNG 后，按 [Avoid](#avoid-common-mistakes) 复查颜色对比度、同类页标题是否齐平、数字与单位有没有被拆行、模板装饰有没有错位。这些几何判据覆盖不到，需要看图 + 读生成代码。**看图用 `read` 直接读渲染出的 PNG**；`view_image` 拒收工作区路径时换 read，**严禁把 base64 手抄进工具参数**（撞单轮输出上限，E1 真实事故，见 office-base「渲染目检工具纪律」）。
 
 <!-- nextclaw-mod: 2026-12-01 校正降级口径。评测实证（跑次 D6a）：模型把「无法渲染复核」误读成「无法完成任务」，exec=0、零产物直接放弃。故本段明确：渲染复核不可用 ≠ 任务失败——仍必须完成结构级 QA 并照常生成、交付 PPT，只是不得虚称做过视觉检查。「无法做某项复核」永远不构成放弃整个任务的理由。 -->
-**如果三层里只剩第 1 层（既无 PowerPoint/WPS、Edge 也跑不了）**：**照常生成并交付 PPT，不得因此放弃任务**。此时仍必须跑完 `scripts/qa_deck.py` 的全部结构级 + 几何检查并修复其 error，然后在交付说明中如实注明「未做视觉渲染复核，请用 PowerPoint / WPS 打开确认版面」。诚实性要求不变：**不得虚称已做过视觉检查**，不要用读 XML 冒充看图；但「未做渲染复核」只影响交付说明的措辞，不影响交付本身。
+**未触发原生渲染，或触发后原生渲染不可用（PowerPoint／WPS COM 均不可用，只剩 `edge-html` 或连 Edge 也起不来）**：都**照常生成并交付 PPT，不得因此放弃任务**。未触发时，跑完 `scripts/qa_deck.py` 的全部结构级 + 几何检查并修复其 error 即可，回复可报告“结构、几何与图表缓存检查通过”，不能声称“视觉通过／版式已验收”；若提及视觉，可如实写“未做原生视觉复核”。触发但原生不可用时，同样必须跑完并修复 `scripts/qa_deck.py` 的 error，并在交付说明中如实注明「未做原生视觉复核，请用 PowerPoint / WPS 打开确认版面」；用户明确要看预览／截图时，还要说明当前环境原生渲染不可用。诚实性要求不变：**不得虚称已做过视觉检查或看过图**，不要用读 XML 或 Edge 近似结果冒充看图；这些限制只影响交付说明的措辞，不影响交付本身。
 
-用户可见的缺陷清单（有渲染环境时照此逐条看）：文字溢出或截断（最先查）；元素重叠；页脚与正文相撞；间距 <0.3" 或疏密不均；距页边 <0.5"；多列未对齐；低对比度文字/图标；模板装饰错位；文本框过窄导致碎行；同类页标题高度不一致；数字与单位被拆到两行；占位符残留。
+用户可见的缺陷清单（仅在真实原生渲染后按需逐条看；未触发或未做原生渲染不得声称已照此检查）：文字溢出或截断（最先查）；元素重叠；页脚与正文相撞；间距 <0.3" 或疏密不均；距页边 <0.5"；多列未对齐；低对比度文字/图标；模板装饰错位；文本框过窄导致碎行；同类页标题高度不一致；数字与单位被拆到两行；占位符残留。
 
 > 以上 12 项就是完整清单。**上游英文原版（逐条展开、附更细说明）见
 > [`references/upstream-legacy.md`](references/upstream-legacy.md) 第二节** ——
@@ -651,7 +690,7 @@ pptxgenjs emits chart XML PowerPoint refuses to open, and every other tool accep
 >      两份都迁至 references/upstream-legacy.md。
 >      ⚠️ 中文汇总那 1 行**保留** —— 它是逐条复查时的实际检查表。 -->
 
-**After fixes, rerun all four commands above** — the PDF must be regenerated from the edited `.pptx` before `pdftoppm` can reflect your changes.
+**After fixes**：重跑 `qa_deck.py` 复验并修复 error；若本次触发了原生渲染或实际已渲染，只重渲染受影响页／失败项，不再全量重复渲染。修复针对生成器或源文件，不做“看→猜→改→看”的无界循环。上游 `soffice → pdftoppm` 的转图命令链在本机不可用（见上），不要照抄。
 
 ## Dependencies
 
@@ -678,7 +717,7 @@ pptxgenjs emits chart XML PowerPoint refuses to open, and every other tool accep
      ④ **任何「不可用」结论必须先实测（require / import 一次）再下**，不得把文档旧声明当实测事实——
         评测跑次 D6a 里模型引用旧文档「reportedly missing」直接放弃（exec=0、零产物），而同环境 D6b 正常走通，即为教训；
      ⑤ 「无法做某项复核」≠「无法完成任务」：渲染复核不可用时仍须完成结构级 QA（qa_deck.py）并照常交付，
-        在交付说明中如实注明未做视觉渲染复核即可，禁止零尝试放弃。 -->
+        在交付说明中如实注明未做原生视觉复核即可，禁止零尝试放弃。 -->
 
 > **本节由 nextclaw 团队撰写，不属于上游 anthropics/skills 原文。**
 >
@@ -699,8 +738,8 @@ pptxgenjs emits chart XML PowerPoint refuses to open, and every other tool accep
 
 正确做法：
 
-- 改文件内容走 OOXML（解包 → 改 `ppt/slides/slideN.xml` → 打包），不需要 Office 运行。
-- 渲染预览图/PDF **优先用 `scripts/render_preview.ps1`**（PowerPoint COM → WPS → Edge 三级降级，
+- 编辑已有 `.pptx` 默认走内置 live（`ppt_read` → `ppt_edit`，见 [Editing existing decks and templates](#editing-existing-decks-and-templates)），不需要本技能自己创建 Office COM；只有在 planned 文件级／允许的文件级路径需要改内容时，才走 OOXML（解包 → 改 `ppt/slides/slideN.xml` → 打包）。
+- 需要渲染预览图/PDF 时**优先用 `scripts/render_preview.ps1`**（Windows PowerShell；PowerPoint COM → WPS → Edge 三级降级，
   见 [Visual QA](#visual-qa)）。只有确实要自己拼 HTML 近似预览、或脚本不可用时才直接调 Edge headless：
   `msedge --headless --screenshot="out.png" --window-size=1240,1754 "file:///<abs>/page.html"`。
   **Edge 走的是非本体渲染（`native:false`），不得当成本体渲染声称** —— 它只还原文字内容与顺序，
@@ -768,7 +807,7 @@ pptxgenjs emits chart XML PowerPoint refuses to open, and every other tool accep
 
 ### 替代路径
 
-**读内容** —— 解包后用纯 XML 解析读 `ppt/slides/slideN.xml`、`ppt/notesSlides/*.xml`。`slide_text.py` 需要 `python-pptx`（默认运行时没有），若要稳妥跨环境就用纯 Python 标准库 `zipfile` + `xml.etree.ElementTree`，或直接用 node 的 `jszip`：
+**读内容（替代路径）** —— 内置 `ppt_read` 不可用，或只做批量文本分析／结构核对时，解包后用纯 XML 解析读 `ppt/slides/slideN.xml`、`ppt/notesSlides/*.xml`。`slide_text.py` 需要 `python-pptx`（默认运行时没有），若要稳妥跨环境就用纯 Python 标准库 `zipfile` + `xml.etree.ElementTree`，或直接用 node 的 `jszip`：
 
 ```js
 const fs = require('fs');
@@ -803,16 +842,16 @@ with zipfile.ZipFile('out.pptx', 'w', zipfile.ZIP_DEFLATED) as z:
             z.write(full, os.path.relpath(full, 'unpacked'))
 ```
 
-**编辑既有文稿** —— 直接改 `ppt/slides/slideN.xml`。结构变更（增删/重排）先改 `ppt/presentation.xml` 的 `<p:sldIdLst>`，再动内容。**绝不手工复制 slide 文件**——`add_slide.py` 本机可用（见下方引导写法），它会把 `_rels`、`[Content_Types].xml`、`sldIdLst` 三处登记一起补上，漏一处 PowerPoint 就打不开。
+**编辑既有文稿（仅 planned 文件级或允许降级时）** —— 可编辑的已有 `.pptx` 默认先 `ppt_read` → `ppt_edit` live，不跳过内置走这里；只有 [Editing existing decks and templates](#editing-existing-decks-and-templates) 列出的 planned 情形（用户明确要改母版／主题 XML、批量重构等内置不支持或主动选择的结构改动等）或允许的文件级降级，才直接改 `ppt/slides/slideN.xml`。结构变更（增删/重排）先改 `ppt/presentation.xml` 的 `<p:sldIdLst>`，再动内容。**绝不手工复制 slide 文件**——`add_slide.py` 本机可用（见下方引导写法），它会把 `_rels`、`[Content_Types].xml`、`sldIdLst` 三处登记一起补上，漏一处 PowerPoint 就打不开。
 
 **校验** —— 走 `$SKILLS_ROOT/office-base/validate.py`（本机实测 `All validations PASSED!`）+ `content_assert.py`，命令见 [File QA](#file-qa-required)。路径一律相对 `$SKILLS_ROOT`（客户端注入的技能根目录），不是仓库根；`cd` 到别处执行时同样成立，但**不要**把它改回裸 `SKILLs/...` 相对路径。
 
-**视觉自检** —— 分两层，**都不是整条死的**：
+**视觉自检** —— `qa_deck.py` 的几何／结构层每次必跑；本体渲染层按顶部 [Visual QA](#visual-qa) 的触发条件进行（两层都不是整条死的）：
 
-1. **几何层（必跑，不依赖渲染）**：`python "$SKILLS_ROOT/pptx/scripts/qa_deck.py" deck.pptx`。越界 / 重叠 / 文本溢出 / 字压字 / 字号 / 图表缓存，全部代码兜底。
-2. **本体渲染层**：`scripts/render_preview.ps1`（PowerPoint COM 优先 → WPS 次选 → Edge headless 兜底）。落到 Edge 兜底时脚本会声明「非本体渲染」，此时只能粗看版式关系，**不能**据此断言排版无问题；字体与换行可能和 PowerPoint 不同。
+1. **几何层（每次必跑，不依赖渲染）**：`python "$SKILLS_ROOT/pptx/scripts/qa_deck.py" deck.pptx`。越界 / 重叠 / 文本溢出 / 字压字 / 字号 / 图表缓存，全部代码兜底。
+2. **本体渲染层（条件触发）**：仅在顶部 [Visual QA](#visual-qa) 的触发条件满足时，才走 `scripts/render_preview.ps1`（Windows PowerShell；PowerPoint COM 优先 → WPS COM 次选 → Edge headless 降级）。只有 `powerpoint-com`／`wps-com` 是原生本体渲染；落到 Edge 时脚本会声明 `native:false`（HTML 近似，非本体渲染），只能粗看文字是否齐全、顺序是否对，**不能**据此断言排版无问题或用于确认版式；字体与换行可能和 PowerPoint 不同。
 
-渲染层拿不到时（既无 PowerPoint/WPS，Edge 也起不来），**仍必须完成第 1 层几何/结构 QA 并照常生成、交付 PPT**，同时在交付说明中如实注明「未做视觉渲染复核，请用 PowerPoint / WPS 打开确认版面」。不得虚称已做过视觉检查、不要用读 XML 冒充看图，也**不得因无法渲染而放弃生成任务**。<!-- nextclaw-mod: 2026-12-01 与 Visual QA 节同口径：渲染复核不可用 ≠ 无法完成任务，禁止零尝试放弃 -->
+未触发原生渲染，或触发后渲染层拿不到时（既无 PowerPoint/WPS COM，Edge 也起不来），**仍必须完成并修复第 1 层几何/结构 QA 并照常生成、交付 PPT**：未触发时回复可报告客观门禁通过；触发但原生不可用时必须在交付说明中如实注明「未做原生视觉复核，请用 PowerPoint / WPS 打开确认版面」。不得虚称已看过图或版式已验收、不要用读 XML 或 Edge 近似结果冒充看图，也**不得因无法渲染而放弃生成任务**。<!-- nextclaw-mod: 2026-12-01 与 Visual QA 节同口径：渲染复核不可用 ≠ 无法完成任务，禁止零尝试放弃；2026-12-17 条件触发口径见 Visual QA -->
 
 ### 引导写法（Windows embeddable Python）
 
@@ -860,6 +899,6 @@ Wrote out.pptx — the new slide is ppt/slides/slide2.xml inside it (unpack to e
 ### 上游文档与脚本的可用性说明
 
 - 上游「Creating with pptxgenjs — gotchas」整节**可用**——`pptxgenjs` 已装，那些 footgun 全部适用，逐条照做。
-- 上游「Structured decks」「Design Ideas」的**代码路径可用**（`pptxgenjs` + `apply_theme.js` 都是 Node，本机实测能跑通 CLI 与模块导出）；**首选 `scripts/build_template.js`** 填 JSON，不要从零写框架。渲染核对走 `scripts/render_preview.ps1`（PowerPoint COM / WPS / Edge headless 三级降级）。
+- 上游「Structured decks」「Design Ideas」的**代码路径可用**（`pptxgenjs` + `apply_theme.js` 都是 Node，本机实测能跑通 CLI 与模块导出）；**首选 `scripts/build_template.js`** 填 JSON，不要从零写框架。需要渲染核对时（按 [Visual QA](#visual-qa) 的触发条件）走 `scripts/render_preview.ps1`（Windows PowerShell；PowerPoint COM / WPS / Edge headless 三级降级）。
 - 上游 `scripts/` 下的 `.py` 脚本本机状态：`clean.py` / `add_slide.py` / `office/validate.py` **可用（需引导）**；`slide_text.py` **随包运行时可跑、默认用户级不行**；`thumbnail.py`（缺 `Pillow` + `soffice`）**不可用**。
-- 若用户坚持要完整的视觉设计稿，需要说明：本机能生成和改文稿，能做结构 / 内容 / 几何校验，也能出渲染预览（PowerPoint 或 WPS 在位时是本体渲染；只有 Edge 时是近似渲染）。仅当三者都不可用时，才需要用户自己开 PowerPoint / WPS 确认最终排版——**此时仍照常完成结构级 QA 并交付 PPT，在交付说明中注明「未做视觉渲染复核」即可，不得放弃生成**。<!-- nextclaw-mod: 2026-12-01 与 Visual QA 节同口径：无法渲染复核 ≠ 无法完成任务 -->
+- 若用户坚持要完整的视觉设计稿，需要说明：本机能生成和改文稿，能做结构 / 内容 / 几何校验；原生预览只在 Windows 上 PowerPoint 或 WPS COM 在位时可用（不承诺 macOS 等平台原生可用），只有 Edge 时是 HTML 近似渲染、`native:false` 不能确认版式。用户明确要看预览／截图而原生不可用时，要如实说明环境限制，不能拿结构检查或 Edge 近似结果冒充原生版面。未触发或原生不可用时仍照常完成结构级 QA 并交付 PPT，在交付说明中注明「未做原生视觉复核」即可，不得放弃生成。<!-- nextclaw-mod: 2026-12-01 与 Visual QA 节同口径：无法渲染复核 ≠ 无法完成任务；2026-12-17 改为条件触发 -->

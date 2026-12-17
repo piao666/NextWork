@@ -18,6 +18,8 @@ license: Complete terms in LICENSE.txt
 > **禁止自主接受、拒绝或删除修订，禁止自主清除批注，禁止以清理副本覆盖原件**——这些操作会改变文档内容，须用户明确选择。
 > 若 `word_edit` 对目标段落返回 `pending-revision` 冲突，先向用户说明，不绕过该保护；只有其它明确返回的只读阻断项（如文档保护、宏、数字签名或外部内容）才按只读处理并停止写入。
 
+> **先定交付形式（`requirements_*` 强制闸之后、普通任务判族之前）**：先确认用户要的是对话答复还是文件；要文件再定格式，然后才判断属于普通生成、阅读还是编辑。不要因为主题像合同、报告、公文或演示就自动落盘。纯文字咨询、解释或索要审查意见，无生成文件或修改文档的明确诉求时直接回答，不造文件、不改文档。需要文件但未指定格式时默认 DOCX；明确要修改已有 Word 文档时按编辑族处理，不另造新文件替代。
+
 > **环境判定先跑预检（F-09，2026-12-02）**：`python "$SKILLS_ROOT/office-base/scripts/preflight.py" --json` 一次跑完解释器/模块/Node/系统工具探测，**以其 JSON 输出为准，不要自行多轮探路**；模块可用性看 `recommended_python_for`（任一解释器带该模块即可用，用对应 python 路径调用）；仅当所有解释器都缺才走替代路径，不现场 pip/npm install。
 
 <!-- nextclaw-mod: 2026-11-27 生成族收口到 L2。实测事故：路由把「起草合同」判给 docx（Selected docx），
@@ -45,37 +47,24 @@ license: Complete terms in LICENSE.txt
 不得照做后只说「已按要求」。**「用户要求优先」只适用于风格维度（字体族 / 行距 / 段距 /
 缩进 / 配色等），不适用于底线维度。**
 
-## 五条硬闸：交付前的强制自检
+> **降级兜底只引用 office-base 四条约定（仅 allowed fallback）**：正常新生成、主动 planned
+> 文件级、修订留痕新文件与 live 原地自动保存都不标兜底；只有本应且本可尝试 live、却因
+> 非保护性限制真实降级且文件级仍能完成同一目标时才适用。四条（`_fallback` 命名及 `-2`/`-3`
+> 冲突后缀、回复首行【兜底交付】、路径字面一致、差距过大可拒绝）的完整判据、格式与例外见
+> `$SKILLS_ROOT/office-base/SKILL.md` 的「兜底交付约定（跨格式：xlsx / docx / pptx 共用；仅 allowed fallback）」。
 
-> **本节只写「什么情况触发 / 怎么判」，不写具体数值。**
-> 真实案例（含具体 twips、页码、处数）在
-> `$SKILLS_ROOT/office-base/references/e12-bid-failures.md`，
-> 需要判断「这个现象算不算同类问题」时去查，**不要从案例反推规则**。
+## DOCX 五条硬闸：本地命令、用法与案例
 
-这五条闸覆盖五类「不是不会做、是做了没验证」的缺陷。
-每条都有对应的机器闸脚本，**判据是退出码，不是文字**。
+**判定口径不在本节重复。** 五条硬闸的断言、执行载体、触发时机、责任与作用域边界统一以
+`$SKILLS_ROOT/office-base/SKILL.md` 的「交付保真检查清单（按作用域）」为唯一规范源：
+闸一对应 **H-1**、闸二 **H-2**、闸三 **H-3**、闸四 **H-4**、闸五 **H-5**；选定签名后的逐项要求见 **SIG-1**。
+本节只保留 DOCX 本地命令、参数语义、操作示例与已知局限。S1/S2/G/SIG 的适用范围以矩阵为准，
+不因本节引用而外推到 XLSX/PPTX 或正常 live；判据有脚本的以实际退出码／输出为准。
+真实案例的原始数值、上下文与案例链接见 `$SKILLS_ROOT/office-base/references/e12-bid-failures.md`。
 
-| # | 闸 | 脚本 | 抓什么 |
-|---|---|---|---|
-| 一 | 字段来源 | `assert_field_sources.py` | 数据里没有却自己填 |
-| 二 | 渲染几何 | `assert_render_geometry.py` | 看不到图就跳过验收 |
-| 三 | 提取归纳 | `extract_layout_facts.py` | 抄错版式口径 |
-| 四 | 目录可用 | `assert_toc.py` | 给了个无效的修法 |
-| 五 | 交付声明 | `assert_delivery_claims.py` | 一句总结盖过没做的事 |
+### 闸一（H-1）：字段来源对照的本地命令与表格处理
 
-### 闸一：字段来源对照表（防「给出理由就破例」）
-
-**触发**：任何「从输入数据填充模板」的任务 —— 模板给空位、数据在外部文件。
-标书 / 合同 / 报表 / 公文 / 简历均适用。
-
-**规则**：交付前必须产出 `<slug>.sources.json`，对**每个已填字段**声明来源。
-
-| source | 含义 | 闸的校验 |
-|---|---|---|
-| `data` | 直接取自输入数据 | 按 `field` 路径回查源文件，取不到 → `FIELD_NOT_IN_DATA` |
-| `template` | 模板原文自带 | 只登记，不校验 |
-| `inferred` | 由数据换算/推算 | **默认一律不通过**，须 `--allow-inferred` 显式放行 |
-| `blank` | 数据未提供，按指令留空 | 允许，但会在 `blanks` 里回报，交付说明须逐条列出 |
+是否触发、来源类型、放行条件与通过判据见矩阵 H-1。本地命令示例：
 
 ```bash
 "$PY" "$SKILLS_ROOT/office-base/assert_field_sources.py" out.sources.json \
@@ -85,12 +74,9 @@ license: Complete terms in LICENSE.txt
       --data 输入数据.json --allow-inferred 服务期限
 ```
 
-**你在交付说明里写的「按行业惯例」「按惯例推算」不构成豁免。**
-豁免权在任务卡（人）手里。这类字段（税率、账期、服务期、报价）
-在标书/合同里属响应性条款，填错可能是废标项，不是风格问题。
-
-**必须反向查漏**：`data` 类字段的值要能在交付文档正文里检索到（`--doc` 会校验）。
-「该填的漏了」和「不该填的编了」常同时发生，只查编造等于只堵一半。
+本地用法：`--doc` 会校验 `data` 类字段能否在交付文档正文中检索到；脚本的失败码与退出结果
+用于定位具体字段（回查失败会报 `FIELD_NOT_IN_DATA`，留空项在 `blanks` 中回报），
+是否豁免、如何声明及交付说明义务仍按矩阵 H-1 与脚本 `--help`。
 
 #### 表格行数：不足要加，**多余要裁**
 
@@ -108,14 +94,10 @@ license: Complete terms in LICENSE.txt
 **唯一例外**：任务是填空式表单（打印后手填），此时保留全部空行才对，
 且应在交付说明写明理由。
 
-### 闸二：渲染体几何验收（防「看不到图就跳过」）
+### 闸二（H-2）：渲染几何验收的本地命令与能力边界
 
-**触发**：任何产出了排版文档（docx/xlsx/pptx）的任务。
-
-**「模型不支持读图」不是跳过验收的理由，是切换到机器判据的信号。**
-
-渲染出 PDF/PNG 后，先确认自己能不能真看图（首次读图返回
-`[Current model does not support images]` 即不可用）。不可用时必须改跑几何验收：
+是否触发、何时以几何验收替代读图及声明责任见矩阵 H-2。渲染出 PDF/PNG 后，
+若模型不能读图（首次读图返回 `[Current model does not support images]`），本地改跑：
 
 ```bash
 "$PY" "$SKILLS_ROOT/office-base/assert_render_geometry.py" out.pdf \
@@ -124,50 +106,33 @@ license: Complete terms in LICENSE.txt
       --forbid-text "错误!未定义书签" "Error! Bookmark"
 ```
 
-| 判据 | 拦什么 |
-|---|---|
-| `BLANK_PAGE` | 只剩页码、正文缺失的页 |
-| `TEXT_OVERFLOW` | 文字块超出页面宽度 |
-| `BOTTOM_CLIPPED` | 文字块底边越出页面 |
-| `ORPHAN_CHAR_SPLIT` | 单字符成行且邻近有长数字（证号/金额被列宽切断） |
-| `HEADER_NOT_REPEATED` | 表格跨页，续页直接接数据行、没有列名 |
-| `FORBIDDEN_TEXT` | 目录残留「错误!未定义书签」等 |
+本地脚本参数语义：
 
-**必须传 `--baseline <模板渲染体>`**：模板自身固有的排版问题
-（原目录的失效域、固有折行）不该算在本次交付头上，否则闸会因为
-「模板本来就烂」而永远红。传了之后只报**新增项**，
-且用**内容指纹**匹配而非计数（内容增删会让页码漂移，计数相等会漏报）。
+- `--baseline <模板渲染体>` 用于排除模板固有排版问题、只报**新增项**；脚本按**内容指纹**
+  匹配而非计数（内容增删会让页码漂移，计数相等会漏报）。
+- `--check-table-continuation` 检查跨页表头续显；`--forbid-text` 定向拦截禁词。
+  脚本判据码包括 `BLANK_PAGE`、`TEXT_OVERFLOW`、`BOTTOM_CLIPPED`、`ORPHAN_CHAR_SPLIT`、
+  `HEADER_NOT_REPEATED`、`FORBIDDEN_TEXT`，命中含义以脚本输出为准。
 
-**口径**：本闸证明「没有可机检的排版硬伤」，证明不了「好看」。
-不可视时交付说明必须写「未做人工目检，已用几何验收替代」；
-可视时必须真的逐页看。两者不可互相冒充。
+**口径边界**：本闸只证明「没有可机检的排版硬伤」，证明不了「好看」；可视／不可视的
+声明的措辞边界见矩阵 H-2，两者不可互相冒充。
 
-> **能力边界（诚实标注）**：中文被压成竖排（如「持续有效」→「已通/过复/审」）
-> 靠几何特征判不了 —— 「短片段」既是挤压的表现，也是表格正常短值
-> （年/万元/是）的形态，坐标上没有区别。要判得准需做「列宽 vs 该列最长
-> 文本所需宽度」的语义比较，属另一量级的工作，**尚未实现**。
-> 遇到这类可疑现象，用 `--forbid-text` 定向禁词或人工目检。
+**已知能力边界（本脚本尚未实现）**：中文被压成竖排（如「持续有效」→「已通/过复/审」）
+靠几何特征判不了 —— 「短片段」既是挤压的表现，也是表格正常短值（年/万元/是）的形态，
+坐标上没有区别。要判得准需做「列宽 vs 该列最长文本所需宽度」的语义比较。
+遇到这类可疑现象，用 `--forbid-text` 定向禁词或人工目检。
 
-### 闸三：提取版式必须「归纳」，不许「取样」（防抄错口径）
+### 闸三（H-3）：版式归纳的本地命令与报告示例
 
-**触发**：任务要求「从这份文档提取格式，再做一份新的」——
-不给版式参数，靠自己从既有文件读出规则。
-
-**规则：提取任何版式属性前，必须先按语义分组统计，再取组内主流值。**
+触发条件、分组统计、占比阈值与报告义务见矩阵 H-3。本地命令：
 
 ```bash
 "$PY" "$SKILLS_ROOT/office-base/extract_layout_facts.py" 模板.docx \
       --from-chapter 第X章 -o layout-facts.json
 ```
 
-工具输出每组的主流值 + **占比** + `mixed` 告警。用法三条：
-
-1. **占比 <80% 一律视为「组内不统一」**（工具在 `mixed` 里列出）。
-   此时**不得直接取主流值**，必须往下分子类型 ——
-   同一属性在模板里可能有多种值，它们不是错，是在不同位置。
-2. **交付说明里报版式数值时，必须同时报分布**，**不许只报一个数**。
-   只报一个数意味着没做归纳，只是碰巧挑了一个。
-3. **表格内文字单独成组**，绝不与正文混统 —— 两类的字号、行距、对齐差异很大。
+工具输出每组的主流值、占比与 `mixed` 告警；遇到告警按矩阵 H-3 继续分组，不要直接取主流值。
+以下是本地报告格式的概念示例（占位符不是可抄的版式数值）：
 
 **反例（不许这样写报告）**：
 > 正文首行缩进 <某个值> ≈ 2 字符
@@ -179,34 +144,20 @@ license: Complete terms in LICENSE.txt
 > 节标题 <C>（n/n）、表下注释 <D>（x/y）、落款 <E>（x/y）。
 > 本次新写正文统一用 <B>（与模板编号条款一致），表格注释用 <D>。
 
-**要点是「报分布 + 说明选值理由」，不是这些具体数字。**
-真实案例的原始数值见 `references/e12-bid-failures.md`。
+这些数值只示范「报分布 + 说明选值理由」；真实案例的原始数值与链接见
+`$SKILLS_ROOT/office-base/references/e12-bid-failures.md`。
 
-### 闸四：目录可用性（防「给个看起来合理但无效的方案」）
+### 闸四（H-4）：目录检查的本地命令与悬空域处理
 
-**触发**：文档含目录（TOC 域或静态目录）。
-
-**规则：目录必须交付后可直接使用** —— 打开就是对的，不需要用户手工修。
+何时触发、各目录形态的判定、失败码与声明要求见矩阵 H-4。本地命令：
 
 ```bash
 "$PY" "$SKILLS_ROOT/office-base/assert_toc.py" out.docx --pdf out.pdf
 ```
 
-判据四档，按目录的实际形态分支：
-
-| 目录形态 | 判定 |
-|---|---|
-| 无目录 | PASS（不适用） |
-| 静态文本（无域） | 核页码 + **核标题是否真落在该页** → 全对才 PASS |
-| 域目录 + 书签齐全 | PASS，交付说明须写「需按 F9 更新页码」 |
-| **域目录 + 书签缺失** | **FAIL**（`TOC_DANGLING_BOOKMARKS`） |
-
-**关键认知：书签缺失时，更新域会让情况变糟。**
-缓存页码看着正常，一重算就全部变成「错误!未定义书签」。
-所以「让用户按 F9」不是「没做完」，是**给了错误方案**。
-
-**陷阱**：只看 XML 文本查「错误!未定义书签」查不出来
-（XML 里没有这几个字，那是重算域时才产生的）。**必须查书签定义**。
+**本地陷阱**：只看 XML 文本查「错误!未定义书签」查不出来（XML 里通常没有这几个字，
+那是重算域时才产生的），必须查书签定义。书签缺失时更新域反而会让缓存页码变成错误域，
+不能让用户按 F9 了事；判定与 `TOC_DANGLING_BOOKMARKS` 等结果以矩阵 H-4 和脚本输出为准。
 
 **处理悬空域的完整动作**（照顺序做，不要只做一半）：
 
@@ -216,31 +167,26 @@ license: Complete terms in LICENSE.txt
 3. 分页会因内容增删而变 → **迭代到页码稳定**；
 4. 交付说明写明「目录为静态文本，页码已核；后续若再改正文需手工修正」。
 
-**PDF 后端**：页码核验用 `pymupdf`（**已实测可用**，见 `python-skill-requirements.json`）。
-缺它时自动退回 `pdfplumber`，结论带 `confidence: low`、
+**域目录且书签齐全的本地声明**：确需用户更新域时，交付说明写明「需按 F9 更新页码」
+（与矩阵 H-4 的声明边界一致；静态文本或悬空域不得照搬此声明）。
+
+**PDF 后端（本地实测）**：页码核验优先用 `pymupdf`（见 `python-skill-requirements.json`）。
+缺它时脚本自动退回 `pdfplumber`，结论带 `confidence: low`、
 报错码是 `TOC_PAGE_UNVERIFIED`（存疑）而非 `TOC_PAGE_MISMATCH`（确定失败）。
-**看到 `low` 就换环境用 pymupdf 复核，别直接定性。**
+看到 `low` 就换环境用 pymupdf 复核，别直接定性。
 （实测对照：同一份产物 39 条目录页码，pymupdf 39/39，pdfplumber 36/39。）
 
-### 闸五：交付声明不得超出实际执行的检查（防「一句总结盖过没做的事」）
+### 闸五（H-5）：交付声明的本地命令与措辞示例
 
-**触发**：任何要写交付说明或向用户汇报的任务。
-
-**规则：说了就得能证，不能证就限定范围。**
+何时触发、可机检／不可机检断言的判定与责任见矩阵 H-5。本地命令：
 
 ```bash
 "$PY" "$SKILLS_ROOT/office-base/assert_delivery_claims.py" 交付说明.md \
       --doc out.docx --render-dir work/preview --reply reply.md
 ```
 
-判据两类：
-
-| 类 | 例子 | 处理 |
-|---|---|---|
-| **可机检的具体断言** | 「表格总数 N 张」「合计 X 元」 | 回查交付物，对不上 → `CLAIM_CONTRADICTED` |
-| **不可机检的整体断言** | 「所有验证通过」「已逐页目检」 | 要证据；没有 → `CLAIM_UNBACKED` |
-
-**措辞口径**：
+本地脚本分别以 `CLAIM_CONTRADICTED`、`CLAIM_UNBACKED` 报告可机检的具体断言对不上、
+不可机检的整体断言无依据；**以下措辞只作示例，判据与措辞义务以矩阵 H-5 为准**：
 
 | 可以写 | 不可以写 |
 |---|---|
@@ -249,9 +195,9 @@ license: Complete terms in LICENSE.txt
 | 「本说明仅核数据一致性，排版未经检查」 | 「版式完全保真」但没做 baseline 比对 |
 | 「以下 N 项已核：…（逐项列）」 | 「全部检查已通过」 |
 
-**为什么必须同时查对话回复**：交付说明可能写得很克制（只列实际核过的项），
-而违规只发生在最后一句汇报里。**文件审核查不出对话里的虚报**。
-所以 `--reply` 参数不是可选项，是这条闸成立的前提。
+**`--reply` 的本地用法**：交付说明可能写得克制，违规只发生在最后一句汇报里，文件审核
+查不出对话虚报，所以 `--reply` 不是可选项。命令应同时传入 `--doc`、实际 `--render-dir`
+与 `--reply`，结果只按脚本实际退出码／输出声明。
 
 > 这条闸不能自动判断「你有没有真的看图」。它能做的是：
 > 一旦写了整体断言，就要求拿证据或改措辞。
@@ -264,18 +210,19 @@ license: Complete terms in LICENSE.txt
 `office-base/assert_layout.py` 的 `assert_bottom_line` 强制断言（不受 `--override`
 影响，任一底线 FAIL 整体 `passed:false`）。完整口径见 `office-routing/SKILL.md` §3.1b。
 
-## 轮次快照纪律（多轮修改同一交付物，每轮必守）
+## 轮次快照与历史保全（多轮修改同一交付物）
 
-<!-- nextclaw-mod: 2026-12-01 P-2/F-14 技能侧下沉。评测 B4 实证：三轮改同一
-     xlsx，R3 改名输出后 R1/R2 交付物全盘消失、无快照不可回滚。口径与
-     office-routing/SKILL.md §3.4b 同源，本节自包含——只读本技能也能看到。 -->
+<!-- nextclaw-mod: 2026-12-01 P-2/F-14 曾在此下沉轮次快照正文。历史反例：B4 评测
+     三轮改同一 xlsx，R3 改名输出后 R1/R2 交付物全盘消失、无快照不可回滚。现按 WP-04
+     单点化到 office-base「轮次快照与历史保全（xlsx / docx / pptx）」；本节只保留要点与
+     引用，历史说明不另立规则。 -->
 
-同一会话多轮修改同一 docx 时：①**每轮写盘前**先把上一轮产物复制为
-`<名>.r<N>.bak`（或带轮次后缀的快照），确认复制成功再写盘；②本轮改名输出时，
-**旧名文件保留不删**（rename/move 旧件视为删除）；③回复中逐轮给出本轮产物与
-上一轮快照的路径；④禁止任何清理/重命名机制静默删除历史轮次交付物。
-编辑族 unpack → 改 XML → pack 的每一次写盘同样适用。
-反例来源：B4 评测（2026-12-01）。
+多轮修改同一 `docx` 交付物（live 原地自动保存与 planned 文件级均适用）时，**每个交付写盘轮前**
+按 `$SKILLS_ROOT/office-base/SKILL.md` 的「轮次快照与历史保全（xlsx / docx / pptx）」留档并逐轮
+回报实际路径，历史只增不删。该节是轮次定义、`.r0.bak`/`.rN.bak` 命名与编号冲突、实际路径
+回报及清理边界的唯一规范源；这是助手工作时序纪律，不是运行时自动版本库或事务回滚承诺。
+DOCX 的修订留痕新文件与其它文件级 XML 输出同样逐轮留档，不把 `rN` 误解为仅脚本通道才需要；
+快照也不授权文件级脚本覆盖用户原件。反例来源：B4 评测（2026-12-01）。
 
 ## 数值/文本修复必须全 part 扫描（禁止只修可见正文）
 
@@ -283,11 +230,11 @@ license: Complete terms in LICENSE.txt
      slide/chart 漏 notesSlides（图表修了 14.3、备注漏 14.2）。docx 同口径：
      修复扫描面必须是整包。与 office-routing/SKILL.md §5.1b 同源，自包含。 -->
 
-凡修复 docx 中的数值/文本错误，必须扫描包内**全部** XML part：
+**文件级修复或脚本后处理** docx 中的数值/文本错误时，必须扫描包内**全部** XML part：
 `word/document.xml` 之外，还含 `footnotes.xml` / `endnotes.xml` / `comments.xml` /
 页眉页脚 / 文本框（`w:txbxContent`）。修复后对**修复后的整包**重跑
 `validate.py` + `content_assert.py` + `assert_layout.py`，并在全部 part 里复查
-旧值零残留；禁止只修可见正文就声称「已修复」。
+旧值零残留；禁止只修可见正文就声称「已修复」。正常 `word_read` → `word_edit` live 按工具实际返回的逐条结果和读回核对汇报，不自动套用这组文件级脚本门禁，也不得仅凭改了可见正文就声称整包旧值已清除；用户要求全包一致或需修页眉、脚注等其他 part 时，明确核验范围，必要时按 planned 文件级路线处理。
 反例来源：A4 评测（2026-12-01）。
 
 ## 先判族：生成族一律先走 `office-routing`（L2）
@@ -312,11 +259,11 @@ license: Complete terms in LICENSE.txt
      显式版式参数」误当成「无版式要求 / 非正式」，援引下表 throwaway 行绕开 office-routing，
      直写 docx npm 照做 8pt/0 边距。显式参数是 override 通道的输入，绝不是绕开理由。 -->
 
-**用户提出任何显式版式参数（字号 / 字体 / 行距 / 边距 / 页码等）时，一律先走
+**从零生成正式 Word，或 planned 文件级重排／重做一份文档的版式时，用户提出显式版式参数（字号 / 字体 / 行距 / 边距 / 页码等），一律先走
 `office-routing` 的 override 通道**——显式要求是「部分覆盖签名基线」的输入
 （`--override` 只补被点名的字段，其余维度仍按签名走），**不是**「无版式要求」，
 更不是绕开 S1→S2→S3 的理由。签名基线与用户要求冲突时，正确处置是
-**override + 底线检查（见上节「交付底线」）+ 风险告知**，不是绕开体系直写脚本。
+**override + 底线检查（见上节「交付底线」）+ 风险告知**，不是绕开体系直写脚本。已有 Word 的普通改动仍按编辑族：只改特定文字／字符格式／段落格式，用上方 live 的 `replace_text`、`set_text`、`format_text`、`format_paragraph` 等真实操作，不当作重新生成，也不套生成签名流水线。
 
 A `.docx` is a ZIP archive of XML files. Choose your approach by task:
 
@@ -324,8 +271,8 @@ A `.docx` is a ZIP archive of XML files. Choose your approach by task:
 |---|---|
 | **Create** a formal document (合同/公文/标书/报告/方案…) | **先走 `office-routing` 的 S1→S2→S3**，不要在此直写脚本 |
 | **Create** a throwaway / 无版式要求的简单 docx（**仅限用户未提任何版式参数**） | Write a `docx` (npm) script — see gotchas below；仍须跑 office-base 三道门禁 + 自查「交付底线」三条。**用户给了显式版式参数 → 走 office-routing override，不适用本行** |
-| **Edit** an existing document | unpack → edit `word/document.xml` → `zip` (docx-js cannot open existing files) |
-| **Read** content | `jszip` 读 `word/document.xml`（本机无 `pandoc`，见环境约束节） |
+| **Edit** an existing document | 首选 `word_read` → `word_edit` live 原地编辑并自动保存（见 [Editing existing documents](#editing-existing-documents)）；普通编辑不解包。仅 planned 文件级（明确要修订留痕、批注/页眉页脚等内置不支持、或显式 XML 结构改动）才用脚本产出新文件；非保护性限制下允许的降级按兜底通道处理 |
+| **Read** content | 首选 `word_read` 的 accepted view（只读可见结构，不代用户接受修订）；只有批量文本分析或确需原始包结构／其他 XML part 时才用 `jszip`／`geometry.py` 读原始内容，并说明原始视图可能含 accepted view 隐藏的修订内容，不冒充当前可见结构（本机无 `pandoc`，见环境约束节） |
 
 <!-- nextclaw-mod: 2026-12-01 W6 执行缺口：throwaway 行收窄。原「无版式要求」被模型解读为
      「用户给了显式参数但非正式签名」也能援引；现收窄为「用户未提任何版式参数」，显式参数
@@ -353,8 +300,8 @@ A `.docx` is a ZIP archive of XML files. Choose your approach by task:
 >    不要设 `NODE_PATH`、不要 `npm install`、不要因「怕跑不起来」预先改道。
 > 2. **已经写出 `layout.html` 就必须把它喂给 `convert.mjs`**，不得把它当"参考稿"再用脚本手工复刻一遍。
 >    S2 的产物是 S3 的**输入**，不是设计草案。
-> 3. **任何路径产出的 `.docx`，交付前都必须跑完 office-base 三道门禁**（见下方「交付前门禁」），
->    退出码全 0 才算合格。`validate.py` 对空包也报 PASSED，**必须再跑 `content_assert.py`**。
+> 3. **从零生成或文件级写出的 `.docx`，交付前都必须跑完 office-base 生成／文件级三道门禁**（见下方「交付前门禁」），
+>    退出码全 0 才算合格。`validate.py` 对空包也报 PASSED，**必须再跑 `content_assert.py`**。正常 `word_edit` live 原地编辑不套这套生成流水线，按 `office-base` 保真矩阵的作用域和工具实际结果交付／声明。
 
 `docx` is preinstalled — do not run `npm install` first; write the script and `require('docx')` directly. Only if that require fails: `npm install docx`. The model knows the API; these are the footguns:
 
@@ -493,25 +440,39 @@ PY="$PYTHON"   # 或 "%APPDATA%/*/runtimes/python-win/python.exe"
 
 > **读图不可用时**（首次读图返回 `[Current model does not support images]`）：
 > 不许跳过、不许把「验证通过」写进汇报。改跑 `office-base/assert_render_geometry.py`
-> 做几何验收（见前文「闸二：渲染体几何验收」），交付说明如实写
+ > 做几何验收（见前文「闸二（H-2）」的本地命令与矩阵 H-2），交付说明如实写
 > 「未做人工目检，已用几何验收替代」。**这是替代，不是等价**，措辞不得混用。
 
 ## Editing existing documents
 
-<!-- nextclaw-mod: 2026-11-27 重写本节。原文那条链在本机是**断的**，模型试不通就退化成
-     纯文本替换（实测 replace-text.js，产物 w:ins=0 / w:del=0，用户看不出改了哪里）：
+<!-- nextclaw-mod: 2026-11-27 历史记录（说明当时为何改走文件级脚本，不压现行首选口径）：
+     原文那条链在本机是**断的**，模型试不通就退化成纯文本替换（实测 replace-text.js，
+     产物 w:ins=0 / w:del=0，用户看不出改了哪里）：
        · `zip -XrDy` —— 本机没有 zip 命令；
        · `scripts/office/soffice.py` —— 本机没有 LibreOffice；
        · `merge_runs.py` / `comment.py` 的 `from office.helpers import ...`
          —— 工具迁到 office-base 后 import 未同步，ModuleNotFoundError（已修）。
-     现改为：解包/打包走 Python（office-base 的 safe_extract / rezip），
-     留痕替换走新增的 track_replace.py，校验走 office-base/validate.py。全部实测可跑。 -->
+     当时改为：解包/打包走 Python（office-base 的 safe_extract / rezip），
+     留痕替换走 track_replace.py，校验走 office-base/validate.py。
+     这些文件级脚本保留用于 planned 文件级新产物或经允许的降级，不再是一般编辑的默认路线。
+     现行规则以下方首选 callout 为准：已有文档的普通编辑 word_read → word_edit live。 -->
 
-### 「把 A 改成 B」= 修订留痕，用 `track_replace.py`（唯一正确出口）
+> **首选：`word_read` → `word_edit`，在既有文件上 live 原地编辑并自动保存。** 只要目标文件已存在、内置 Word 编辑器能打开并接管、所需操作在下列真实能力内，且没有被权限或保护规则阻断，就走这条；保留原路径，不标 `_fallback`、不写【兜底交付】，不改用文件级脚本另存。不要先解包改 `word/document.xml`，也不要先尝试不可用的 `tracked` 模式。
+>
+> 0. **写盘前先快照（live 也要）。** 在本轮第一次调用会写入的 `word_edit` 前，先把同目录当前原件复制为 `<业务名>.r0.bak`（例如 `cp -- 项目通知.docx 项目通知.r0.bak`，保留原扩展名；已有备份不得覆盖，多轮在下一交付轮写前取下一个未占用序号）。自动保存、每批一步 undo 都不能替代跨轮快照；最终回复必须列出生效文件与实际快照路径。统一纪律见 `$SKILLS_ROOT/office-base/SKILL.md`「轮次快照与历史保全（xlsx / docx / pptx）」。
+> 1. **读取：`word_read`。** 用返回的 `revision` 和可见段落的 `id`、文本；文本是已接受视图（accepted view）的投影：pending 修订的插入/替换按接受后的形式显示，被 pending 修订删除的段落以及被删表格行/单元格内的段落可能不显示。这是只读视图，不替用户接受修订；pending 修订另行列出，不能当作已解决。`id` 只寻址可见的 accepted 结构。
+> 2. **写入：`word_edit`（默认 `direct`，live 生效并自动保存）。** 传入基于当前 `word_read` 的 `expectedRevision`；文档被改动或 revision 不匹配时先重新 `word_read`，不要沿用旧 id。只支持这七种操作：`replace_text`（替换段内精确短语，保留格式）、`set_text`（替换整段文本）、`insert_paragraph`（按段落 id 或 `start`/`end` 锚点前后插入）、`delete_paragraph`、`format_text`（字符/字体格式）、`format_paragraph`（段落样式、对齐、行距/段距/缩进）、`insert_table`（按锚点插入表格）。单次 1–200 条编辑；文本字段每项 ≤20000 字符，表格 ≤200 行 × 30 列。
+> 3. **本构建没有 review 模块，不能产出或处理修订。** `word_edit` 的 `tracked` 模式与 `word_resolve_revisions` 都被明确拒绝且**零写入**：前者逐条返回 `status: error`、`reason: review-module-required`，绝不静默改成 `direct`；后者返回不可用、不修改文档。不要承诺 `tracked` 可用，不要先调用一次必失败的 `tracked`，也不要把不可用的 `word_resolve_revisions` 当作解法。**用户明确要本次改动带修订痕（可接受/拒绝）时，直接规划文件级 planned 新文件**（如 `track_replace.py`，见下节）：用正常业务名、默认不覆盖原件，属于正常 planned 产出，不是 `_fallback` 或系统降级兜底。仅要求“保留/不要损坏文档里已有的修订或批注”不是新增留痕请求，仍属上条保护边界；不得据此用自写 Python/JS 直接改写 OOXML 来绕开 `word_read` → `word_edit`，要改未受保护段落也走 live 让工具逐条处理。
+> 4. **pending 修订是保护边界，不是可清理的障碍。** 目标段落带 pending 修订（包括结构删除等保护）时会被拒绝/跳过（`skipped`、`reason: pending-revision`），不得绕过、清除或自动接受、拒绝、删除修订，也不得清批注或拿清理副本覆盖原件。校验/预演发现此类冲突时整次调用不写入，不能把冲突目标或其同批目标报成已改；其它未被保护的段落可另行通过 `word_read` → `word_edit` 编辑，但只按实际逐条结果报告成功与跳过，不得改用解包、自写脚本或清理副本重写同一 DOCX 来规避保护判定。
+> 5. **live 非原子，失败或超时先核对。** 写入前会在副本上校验/预演，失败或冲突即零写入；一旦开始写入，后续编辑可能失败而先前编辑已经生效。调用失败或超时后先 `word_read` 核对实际文档状态与 revision，再决定下一步，不盲重试整批。只按返回的逐条结果声明实际生效的编辑（`applied` / `applied-unmanaged` / `proposed` 才表示已生效）；`skipped`、`error` 或未执行的不算成功。保存失败不要宣称已落盘，更不要无条件承诺“保留全部内容”；只按实际生效范围和未触碰内容陈述。
 
-**用户要求改既有文档的文字时，默认交付带修订留痕的版本**，让改动可接受/可拒绝。
-**禁止**直接改 `<w:t>` 文本或写脚本做纯字符串替换 —— 那样 `w:ins`/`w:del` 全为 0，
-改动无痕，用户无法审阅，属不合格产物。
+### 用户明确要修订留痕时：planned 文件级新文件，用 `track_replace.py`
+
+**本条只用于用户明确要求修订留痕（改动可接受/可拒绝），或明确需要相应修订/XML 结构的 planned 文件级路线。** 普通改文字走上方 `word_read` → `word_edit` live，不默认加修订痕，也不先调用本构建不可用的 `tracked` 模式；需要留痕时直接从源文档产出带 `w:ins`/`w:del` 的新文件。新产物用正常业务文件名、默认不覆盖原件（`in.docx` 是源件，`out.docx` 是新产物路径）；它是主动规划的 planned 交付，不是 `_fallback`，不标【兜底交付】，也不是系统降级兜底。
+
+多轮修订留痕输出仍受轮次快照纪律约束：每个交付写盘轮前按 `$SKILLS_ROOT/office-base/SKILL.md` 的「轮次快照与历史保全（xlsx / docx / pptx）」留档并逐轮回报实际路径（DOCX 本地要点见上文「轮次快照与历史保全（多轮修改同一交付物）」）。
+
+文件级留痕替换**禁止**无痕地只改 `<w:t>` 或写脚本做纯字符串替换 —— 那样 `w:ins`/`w:del` 全为 0，改动了却无留痕，用户无法审阅，不能作为留痕产物。
 
 ```bash
 PY="$PYTHON"   # 客户端注入的权威解释器；未注入时用 "%APPDATA%/*/runtimes/python-win/python.exe"
@@ -531,7 +492,11 @@ PY="$PYTHON"   # 客户端注入的权威解释器；未注入时用 "%APPDATA%/
   `w:ins`=3 / `w:del`=3 / `w:delText`=3，author 正确，
   `validate.py --author` → `Paragraphs: 68 → 68 (0)` + `All validations PASSED!` 退出码 0。
 
-### 其它结构性编辑（改表格、加段落、动样式）
+### 仅限 planned 文件级的其它结构编辑（批注、页眉页脚、修订留痕、显式 XML 等）
+
+普通编辑（含 `word_edit` 支持的改文字、插删段落、设置字符/段落格式、插入表格等）走上方 live，不再解包。只有用户明确要批注、页眉页脚等内置 `word_edit` 未提供的能力，或显式要求改动 XML 结构，或 live 确实做不到且允许降级时，才走下面的文件级路线：从稳定原件输出新文件、用正常业务名、默认不覆盖原件，并说明采用文件级方式的原因。主动规划的 planned 新文件不是 `_fallback`，不标【兜底交付】；只有本可 live 却因非保护性限制无法完成且允许重试后仍失败等降级情形，才按兜底通道命名和报告，不混同 planned，也不得绕过只读/保护阻断。
+
+本节批注、页眉页脚、显式 XML 等文件级输出同样受轮次快照纪律约束：多轮仍须每个交付写盘轮前按 `$SKILLS_ROOT/office-base/SKILL.md` 的「轮次快照与历史保全（xlsx / docx / pptx）」留档并逐轮回报实际路径（DOCX 本地要点见上文「轮次快照与历史保全（多轮修改同一交付物）」）。
 
 ```bash
 # 解包（不要用 unzip：外部 docx 不可信，symlink 会被还原）
@@ -548,6 +513,8 @@ from helpers import rezip; from pathlib import Path; rezip(Path('unpacked'), Pat
 
 "$PY" "$SKILLS_ROOT/office-base/validate.py" out.docx --original in.docx
 ```
+
+以下 XML 级说明（`merge_runs.py`、手工留痕结构、`validate.py --original --author`）只服务上述文件级 planned 路径（或经允许的文件级降级），不是普通编辑或 live 的默认步骤；当前构建不提供 `word_edit` 的 `tracked` 模式。
 
 `.doc` 旧格式本机转不了（无 LibreOffice），如实告知用户请另存为 `.docx`，不要探测 `soffice`。
 
@@ -571,7 +538,7 @@ An empty bullet in either view is an artifact of that view, not a defect in the 
 
 ## Comments
 
-Comments require six cross-linked files. Use the helper — directory mode when you'll also be editing `document.xml` (saves an unzip/rezip cycle), `.docx`-direct mode otherwise:
+**批注属于 planned 文件级能力（`word_edit` 不提供批注操作）；不要为普通文字/格式编辑使用本流程。** 仅当用户明确要添加批注等内置不支持的结构改动时才用。Comments require six cross-linked files. Use the helper — directory mode when you'll also be editing `document.xml` (saves an unzip/rezip cycle), `.docx`-direct mode otherwise:
 
 ```bash
 # Against an already-unpacked directory (preferred when also placing markers)
@@ -603,7 +570,7 @@ The script writes `comments.xml`, `commentsExtended.xml`, `commentsIds.xml`, `co
 
 正确做法：
 
-- 改文件内容用 `docx` (npm) 或 `jszip`（本技能自带脚本），不需要 Office 运行。
+- 文件级改文件内容（planned 或经允许的降级）用 `docx` (npm) 或 `jszip`/本技能自带脚本，不需要 Office 运行；已有 Word 文档的普通编辑用内置 `word_edit` live，也不启动 Office COM。
 - 渲染预览/PDF 用 Edge headless（`msedge` 不在 PATH 里，必须给绝对路径）：`"/c/Program Files (x86)/Microsoft/Edge/Application/msedge.exe" --headless --print-to-pdf="out.pdf" "file:///C:/abs/page.html"`。
 - 真需要 COM 时：只对你打开的那个文档调 `Document.Close()`，**绝不 `Application.Quit()`**。先用 `[Runtime.InteropServices.Marshal]::GetActiveObject('Word.Application')` 探测，已存在实例时只操作自己的文档。
 - **多子代理/多任务并发期间例外**：共享实例会被并行会话同时操作，一方崩溃殃及另一方（E2 真实事故）。并发时改用 `New-Object -ComObject` 新建私有实例，仍只 `Close()` 自己的文档、不写 `Quit()`。见 office-base「并发与 COM 实例纪律」。
@@ -615,7 +582,7 @@ The script writes `comments.xml`, `commentsExtended.xml`, `commentsIds.xml`, `co
 可用（`node` 可直接 `require`）：
 
 - **`docx`** (npm) — 建新文档。
-- **`jszip`** — 读写既有 `.docx` 的 `word/document.xml`。
+- **`jszip`** — 文件级读写既有 `.docx` 的 `word/document.xml`（planned 文件级、经允许的降级或分析）；普通编辑首选 `word_read` → `word_edit`。
 
 不可用，且**装不上** —— 不要浪费时间探测：
 
@@ -626,7 +593,7 @@ The script writes `comments.xml`, `commentsExtended.xml`, `commentsIds.xml`, `co
 
 <!-- nextclaw-mod: 2026-11-26 核验方实测更正：原文「Python 脚本全不可用（lxml/defusedxml 未装）」不成立。两份客户端 embeddable Python 均有 lxml；defusedxml 由 $SKILLS_ROOT/office-base/vendor/ 随包提供。 -->
 <!-- nextclaw-mod: 2026-11-26 路径更正。执行引擎的 cwd 是用户工作目录，不是仓库根，本文里所有技能目录路径一律相对 `$SKILLS_ROOT`（客户端注入的技能根目录，Windows 下已是正斜杠），不要再写成裸相对路径 `SKILLs/...`。 -->
-**Python 脚本可用，但有两条运行时注意**（2026-11-26 逐项实测）：
+**Python 脚本可用，但它们是文件级 planned / 经允许降级的工具，不替代已有文档的 live 首选；使用时有两条运行时注意**（2026-11-26 逐项实测）：
 
 - `$SKILLS_ROOT/office-base/validate.py` / `content_assert.py` / `normalize_ooxml.py` **可直连**（入口已自带 sys.path 引导，两份运行时均实测 PASSED）。校验一律走 office-base，不用上游 `scripts/office/validate.py`。
 - **`track_replace.py` / `comment.py` / `merge_runs.py` 现已可直连**，不需要 runpy 引导。
@@ -648,7 +615,7 @@ The script writes `comments.xml`, `commentsExtended.xml`, `commentsIds.xml`, `co
        实测 2026-12-04 该份用户级运行时：openpyxl 与 pandas **都没有**，但有 PIL。
        这类绝对化清单必然会过期，改指 preflight。 -->
 
-### 替代路径
+### 文件级替代路径（planned 文件级或经允许的降级）
 
 **读文本** —— 用 `jszip` 解析 `word/document.xml`：
 
@@ -665,7 +632,7 @@ const JSZip = require('jszip');
 
 **解包 / 重打包** —— 用 `jszip` 逐 entry 写出：`fs.writeFileSync(path.join(outDir, name), await entry.async('nodebuffer'))`；重打包反向合并成一个新 zip 落盘。
 
-**编辑既有文档** —— 读 `word/document.xml` → 改 XML → 用 `jszip` 写回。只改已存在的元素，绝不出现 `<0/>` 这类无命名空间裸标签。
+**编辑既有文档（仅文件级 planned 或经允许的降级）** —— 读 `word/document.xml` → 改目标结构 → 用 `jszip` 另存新文件；普通已有文档编辑首选上方 `word_read` → `word_edit` live，不解包。只改已存在的元素，绝不出现 `<0/>` 这类无命名空间裸标签。
 
 **校验（必做，不依赖任何缺失工具）** —— 纯标准库：
 
@@ -686,6 +653,7 @@ python -c "import sys,zipfile,xml.dom.minidom as m;z=zipfile.ZipFile(sys.argv[1]
      comment/merge_runs 已内置 office-base 引导，不再需要 runpy。新增 track_replace.py。 -->
 `scripts/track_replace.py`（新增，留痕替换）、`scripts/comment.py`、`scripts/merge_runs.py`
 **本机可直连**（已内置 office-base 引导，无需 runpy）。
+它们是文件级 planned 工具（或经允许的降级）；普通已有文档编辑走 `word_read` → `word_edit` live。
 **`scripts/accept_changes.py` 不可用** —— 依赖 `office.soffice`（LibreOffice）。
 校验走 `$SKILLS_ROOT/office-base/validate.py`（可直连，`--original` + `--author` 查留痕）。
 上游 `scripts/office/validate.py` 保留但不再推荐——office-base 版已含 vendored defusedxml 与 embeddable 引导。
