@@ -569,6 +569,23 @@ def t11_palette_scheme():
           {"112233", "445566"} <= {t["color"] for t in pal2["top"]},
           str([t["color"] for t in pal2["top"]]))
 
+    # T11d 边界：纯中性四色（黑/白/灰/浅灰）也能 distinct≥3、max_share<50%，
+    # 但没有任何强调色 —— 证明 distinct 不是「强调色数量」，palette 只是信息性提示。
+    p3 = _FIXTURES / "t11_palette_neutral.pptx"
+    shapes3 = (srgb_sp(2, "n1", 914400, 914400, 1371600, 1371600, "000000")
+               + srgb_sp(3, "n2", 2286000, 914400, 1371600, 1371600, "FFFFFF")
+               + srgb_sp(4, "n3", 3657600, 914400, 1371600, 1371600, "808080")
+               + srgb_sp(5, "n4", 5029200, 914400, 1371600, 1371600, "CCCCCC"))
+    build_deck(p3, [{"shapes": shapes3}])
+    r3 = run_qa(p3)
+    pal3 = r3["deck"]["palette"]
+    check("T11d 纯中性四色也能 distinct≥3/单色<50%（distinct≠强调色数量）",
+          pal3["distinct"] >= 3 and pal3["max_share"] < 0.5,
+          f"distinct={pal3['distinct']} max_share={pal3['max_share']}")
+    check("T11e palette 标注为信息性提示（kind=info，不是门禁）",
+          pal3.get("kind") == "info" and bool(pal3.get("note")),
+          f"kind={pal3.get('kind')} note={pal3.get('note')!r}")
+
 
 def main():
     _FIXTURES.mkdir(parents=True, exist_ok=True)

@@ -33,7 +33,7 @@ license: Complete terms in LICENSE.txt
 ## Scripts
 
 路径相对本技能目录;**引擎cwd是用户工作目录非仓库根**:一律`"$SKILLS_ROOT/pptx/..."`(Python `os.environ['SKILLS_ROOT']`);裸`SKILLs/...`仅仓库根有效.
-**可执行性以预检JSON为准**:build_template.js/qa_deck.py已验证可跑;pptxgenjs(SKILLs/pptx/node_modules 4.0.1)require;apply_theme.js可用;validate.py/clean.py/add_slide.py须依[environment-and-compat.md](references/environment-and-compat.md)"引导写法(Windows embeddable Python)"引导;office-base/content_assert.py直连;slide_text.py需python-pptx,按预检recommended_python_for/python_modules选;thumbnail.py/soffice.py/LibreOffice链不可用.**不可用先实测(require/import一次)再下**;不现场装.参数/历史/去留见[scripts-reference.md](references/scripts-reference.md).
+**可执行性以预检JSON为准**:build_template.js/qa_deck.py/apply_theme.js可跑;pptxgenjs从`SKILLs/pptx/node_modules` require(4.0.1);validate.py/clean.py/add_slide.py依[environment-and-compat.md](references/environment-and-compat.md)"引导写法"引导;office-base/content_assert.py直连;slide_text.py需python-pptx按预检推荐解释器;thumbnail/soffice/LibreOffice链不可用.**不可用先实测(require/import一次)再下**;不现场装.参数/历史见[scripts-reference.md](references/scripts-reference.md).
 
 ## Parametric build
 
@@ -49,11 +49,11 @@ spec:layout(wide默认|16x9),meta{title,author,company,subject,footer},palette(�
 
 **取值以`PALETTES`为唯一事实源**:`--palettes`列10套;本文色号与[design-ideas.md](references/design-ideas.md)三色灵感表仅快照,不一致以PALETTES为准.每套5-7强调色,一页>=3对比色是评测观感核心,三条判据:
 - 一页**必须>=3对比强调色**,**绝不**退化单色系.
-- **最大单色占比<50%**(qa_deck的deck.palette.max_share;同看distinct/top).
+- **最大单色占比<50%**(看生成器色板/实际观感;qa_deck的`deck.palette`只是颜色声明次数启发式提示,不是门禁,不据此判error或推翻模板;distinct≠强调色数量).
 - 换色改palette/colors,**勿把accents删至<3**(--strict-palette报错).品牌色同结构覆盖bg/surface/ink/muted/line/accents[]/up/down/warn/dark{bg,ink,muted},全6位hex不带#.
 
 硬判据另见[Avoid](#avoid-common-mistakes):**每页须有视觉元素(图/表/图标/图形),不做纯文字页;首选默认teal-exec,不退单色/3色灵感**.卡片/留白听Avoid.
-**模板自带版式即合规,勿为风格不满推翻模板**:`build_template.js` 的七种页型已满足「每页有视觉元素」与 Avoid——`toc` 的编号块、`stats` 的指标卡(含 stat-rail 色条)、`conclusion` 的结论块都算视觉元素,属模板既有设计,不适用「NEVER decorative accent stripes / text-only」去否定;**不得**因「模板做不到更好看」改用手写 pptxgenjs。仅**模板覆盖不到该版式**(需时间线/证据链/矩阵等模板外图形)或模板 run 报 error 时才手写,且须先整篇读 [pptxgenjs-guide.md](references/pptxgenjs-guide.md)。
+**模板自带版式即合规**:七种页型已满足「每页有视觉元素」与 Avoid——编号块、指标卡(含stat-rail)、结论块均属既有合规设计,不按装饰条或纯文字页否定,也不仅为更好看而改手写pptxgenjs。仅**模板覆盖不到该版式**(时间线/证据链/矩阵等)或模板报error才手写,且须先整篇读 [pptxgenjs-guide.md](references/pptxgenjs-guide.md)。
 
 ## Delivery bottom lines (no generation path may go below these)
 
@@ -68,7 +68,7 @@ spec:layout(wide默认|16x9),meta{title,author,company,subject,footer},palette(�
 
 ## Creating with pptxgenjs - gotchas
 
-pptxgenjs 4.0.1已装直接require(`SKILLs/pptx/node_modules`);**本机 exec 环境会剥离 `NODE_PATH`(它在引擎 host-env 拦截名单里,`NODE_PATH=... node` 前缀无效)** —— 脚本不在技能目录时用**脚本内绝对路径 require**: `require('/…/SKILLs/pptx/node_modules/pptxgenjs')`(同 apply_theme.js 用 `__dirname` 解析);勿npm install(离线半装使应用起不来).**手写/改pptxgenjs,加模板外页型,报损坏/validate失败必先整篇读[pptxgenjs-guide.md](references/pptxgenjs-guide.md)并逐条照做;全部gotchas/坏档禁区以该文为准.** 入口高频红线:
+pptxgenjs 4.0.1已装直接require(`SKILLs/pptx/node_modules`);**NODE_PATH前缀不可靠**(可能被环境剥离或由shim注入,不要依赖)——脚本不在技能目录时统一用**脚本内绝对路径/`__dirname` require**(如 apply_theme.js);勿npm install(离线半装使应用起不来).**手写/改pptxgenjs,加模板外页型,报损坏/validate失败必先整篇读[pptxgenjs-guide.md](references/pptxgenjs-guide.md)并逐条照做;全部gotchas/坏档禁区以该文为准.** 入口高频红线:
 - 先pres.layout(默认LAYOUT_16x9=10"x5.625"非13.3";WIDE=13.3"x7.5"),越界坐标写出但不在页上.颜色仅6位hex不带#/不用8位否则坏档;transparency(0-100)与opacity(0-1)区分;options/shadow勿共享;shadow offset>=0;每输出new pptxgen().
 - bullet:true勿字面•;每项除末项breakLine;无placeholder每个addText设isTextBox:true;齐边margin:0;备注addNotes.
 - 图表优先原生addChart(趋势线/误差线补series/OOXML;仅PowerPoint无原生形态才图片);堆叠柱条dataLabelPosition仅ctr/inEnd/inBase(outEnd坏档);次坐标组合同给valAxes/catAxes各2项,否则丢图报损坏.
@@ -91,13 +91,13 @@ pptxgenjs 4.0.1已装直接require(`SKILLs/pptx/node_modules`);**本机 exec 环
 ### 首选:live 原位编辑(`ppt_read` -> `ppt_edit`)
 
 已有本地pptx且内置可用:**先ppt_read再ppt_edit就地改**;不跳内置解包,不因thumbnail不可用/未打开/未试跳过.ppt_read返回revision/页尺寸pt/页号版式备注/形状id name kind占位符角色位置尺寸文字表格单元格/选区;expectedRevision取自它,过期重读.
-ppt_edit仅**十三操作**(逐字枚举,不承诺枚举外):文本set_text(换文字保格式,换行起段,前导Tab定级),replace_text(精确短语保周围格式,省略slide/shape搜全页),format_text(粗/斜/下划线/删除线/颜色/字号/字体),format_paragraph(对齐/项目符号层级);表格形状set_table_cell(行列1起),set_bounds(位置宽高pt),delete_shape,add_text_box;页备注add_slide,duplicate_slide,delete_slide,move_slide,set_notes(替换).页号1起按当前顺序,shape用read id;edits按序,后项基于前项生效后.图片/图表数据/批注/母版主题XML等枚举外不在能力.
+ppt_edit仅**十三操作**(枚举外不承诺):set_text/replace_text/format_text/format_paragraph;set_table_cell/set_bounds/delete_shape/add_text_box;add_slide/duplicate_slide/delete_slide/move_slide/set_notes.页号1起按当前顺序,shape用read id;edits按序,后项基于前项生效后.图片/图表数据/批注/母版主题XML等枚举外不在能力.各操作参数、范围与效果**改前必读[editing-and-templates.md](references/editing-and-templates.md)**.
 **保存撤销**:即时可见自动保存;一次ppt_edit(含整批)一步撤销;任一无效整批不应用.主题/版式/动画/未触碰内容只按工具声明保留,不夸大任意/所有/无条件.正常live首选非兜底.
 **异常**:"无效整批不应用"!=超时/保存异常有回滚保证.超时/保存错/结果不明/拒绝:先重read或核对实际文件结果确认已生效/已保存再决定;不假设回滚/原件不动,undo不代备份.只读/权限/安全拒绝报告原因,不绕过/清保护/伪装降级.仅非保护限制(不可用/超能力闸/重试仍失败)且文件级可达同目标才可降级,如实报原因/输出路径/验证;正常planned不标兜底.
 
 ### Planned 文件级:仅限明确结构需求或新建模板产物
 
-解包->改XML->重打包是**planned文件级**,非已有deck默认.仅:1用户明确改母版/主题XML或批量重构(批量增删/重排页/改版式等)不支持或主动选结构改动;2全新或基于模板新建;3内置未提供/不可用/超能力闸等非保护限制且允许降级(先核对现场;保护拒绝不绕行).模板填充/XML结构改动均planned;多轮同交付物每写盘轮前按office-base"轮次快照与历史保全"留.rN.bak并回报.高风险视觉改动按[Visual QA](#visual-qa)触发原生复核.
+解包->改XML->重打包是**planned文件级**,非已有deck默认.仅:1用户明确改母版/主题XML或批量重构(批量增删/重排页/改版式等)不支持或主动选结构改动;2全新或基于模板新建;3内置未提供/不可用/超能力闸等非保护限制且允许降级(先核对现场;保护拒绝不绕行).模板填充/XML结构改动均planned.高风险视觉改动按[Visual QA](#visual-qa)触发原生复核.
 **执行前必读[editing-and-templates.md](references/editing-and-templates.md)**.门槛:
 - 结构增删重排**先于内容**;add_slide原样复制,改后再复制克隆已改内容;clean.py删不在<p:sldIdLst>的页(含新写),须定稿后跑.**绝不手工复制slide**;add_slide登记_rels/[Content_Types].xml/sldIdLst;直接改.pptx须-o out.pptx;复制页仍共享源页chart/SmartArt/内嵌对象.
 - 改XML用defusedxml.minidom;不用xml.etree.ElementTree往返(损命名空间前缀).**模板槽位!=源内容项**:多出槽位删整个组(图片+文本框)不留孤儿.
@@ -119,7 +119,7 @@ ppt_edit仅**十三操作**(逐字枚举,不承诺枚举外):文本set_text(换�
 #### 字号基线与三层口径
 
 编写建议:标题36-44pt bold/节标题20-24pt bold/正文14-16pt/图注10-12pt muted/页脚9pt,可下调至9pt.
-**三层**:①交付底线正文>=**9pt不可破**(用户强求须告知风险,人工判);②编写建议见上;③门禁qa_deck.py:G6 **<10pt->warning不阻断**(白名单kicker/footer/page-num/source/meta);G7 **>24pt->error阻断**(标题/大字报不判上限,30pt stat-value/26pt目录序号白名单).**<9pt才是底线问题**由人工;勿靠调大正文做大字报.--min-font-pt/--max-font-pt优先于签名;用户指定版式用--signature <用户签名>.json整体切换;依据见signatures/general-deck.json的qaGate.note/rationale与[content-and-typography.md](references/content-and-typography.md).
+**三层**:①正文>=**9pt不可破**(用户强求须告知风险,人工判);②编写建议见上;③qa_deck的G6/G7与签名/CLI细则见[content-and-typography.md](references/content-and-typography.md).**<9pt才是底线问题**由人工;勿靠调大正文做大字报.
 
 ### Avoid (Common Mistakes)
 
@@ -143,8 +143,8 @@ ppt_edit仅**十三操作**(逐字枚举,不承诺枚举外):文本set_text(换�
 ## QA (Required)
 
 仅触发原生或实际已渲染才据实图与几何报告修,且只重渲染受影响页/失败项;不做仪式渲染,不因首次交付强制.始终改生成器/源文件重跑qa_deck,不做"看->猜->改->看"无界循环.
-**交付前必跑** `python "$SKILLS_ROOT/pptx/scripts/qa_deck.py" output.pptx`:串S1/S2,G1-G12,C1;**有error退1**,必须修完全部error,不得只跑部分冒充已QA.代号查[qa-codes.md](references/qa-codes.md).门槛:G6 <10pt warning不阻断(装饰白名单);G7 >24pt error(标题/大字报不判上限);G12真值复算需--truth,**涉百分比/比率交付必须带**;G11仅查内部自洽,错值入真值源.参数/自定义签名(如28pt正文extends:"general-deck"改qaGate.maxBodyFontPt;CLI --min/max-font-pt优先)见[qa-manual.md](references/qa-manual.md).零额外依赖仅标准库+lxml;**指定解释器**:PATH python可能缺包,用preflight recommended_python_for/随包resources/python-win/python.exe;缺lxml换解释器,**不pip install**.
-**warning 处置边界(防过度返工)**:`qa_deck` 只要 **error=0 即达标**;G2/G6/G8/G9 等 **warning 不阻断交付**。已用 `build_template.js` 生成且 error=0 时,**不得为消除 warning 推翻模板、改写版式或改用手写 pptxgenjs**——最多在 spec 内小改(如换 visual 类型/减字)后重跑;**若用户任务已满足且产物可交付,直接交付并如实报 warning 数即可**。只有:① error;② 模板确实覆盖不到所需版式;③ 用户明确要求改版面 —— 才值得改结构/手写。不要陷入「修 warning → 换版式 → 再发现新问题 → 再重做」的循环。
+**交付前必跑** `python "$SKILLS_ROOT/pptx/scripts/qa_deck.py" output.pptx`:串S1/S2,G1-G12,C1;**有error退1,修完全部error才算已QA**。门槛:G6 <10pt warning不阻断;G7 >24pt error(标题/大字报例外);**涉百分比/比率交付必须带--truth**(G12真值复算;G11仅查内部自洽,不能防错值入真值源)。代号、参数、自定义签名与解释器细则查[qa-manual.md](references/qa-manual.md)/[qa-codes.md](references/qa-codes.md);用preflight推荐解释器(标准库+lxml),缺lxml换解释器,**不pip install**.
+**warning不阻断交付(防过度返工)**:`qa_deck` **error=0即达标**,G2/G6/G8/G9等warning照常如实交付并报告。不得为消warning推翻已合规模板、改写版式或改手写;仅error、模板覆盖不到所需版式或用户明确要求改版面才改结构/手写,详见[qa-manual.md](references/qa-manual.md)「warning 处置边界」。
 
 ### Content QA (required)
 
@@ -152,7 +152,7 @@ S2只查有无内容;**文字错误,顺序,占位符残留必须另核**.每次�
 
 ### File QA (required)
 
-qa_deck的S1已跑`$SKILLS_ROOT/office-base/validate.py`;明细/单独校验见[qa-manual.md](references/qa-manual.md)"File QA (required)".office-base为四类OOXML共用底座(相对注入技能根非仓库根;自带vendor/defusedxml,lxml由解释器提供).**模板deck必须--original src.pptx**基线化schema/slide检查,避模板自身XSD错冒充实测回归;relationships/content types/charts仍报模板继承问题.**还必须单独** `python "$SKILLS_ROOT/office-base/content_assert.py" output.pptx`:`validate`通过!=有效(漏PowerPoint会修复的图表问题,放过零页deck),两者都跑.pptxgenjs可产PowerPoint拒开而别工具接受的chart XML(XSD能过);失败生成器修重建;从模板删动画形状同时删该页<p:timing>否则PowerPoint提示修复.
+qa_deck的S1已跑`$SKILLS_ROOT/office-base/validate.py`(四类OOXML共用底座由解释器提供lxml;明细见[qa-manual.md](references/qa-manual.md)"File QA (required)").**模板deck必须--original src.pptx**基线化schema/slide检查。**还必须单独**跑`python "$SKILLS_ROOT/office-base/content_assert.py" output.pptx`:`validate`通过≠有效(可漏被PowerPoint修复的图表问题或零页deck),两者都跑;失败改生成器重建;删模板动画形状同时删该页<p:timing>。
 
 ### Visual QA
 

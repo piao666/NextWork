@@ -1830,7 +1830,7 @@ def run_all(deck_path: Path, args) -> dict:
             issues.extend(g12_issues)
 
         deck_info["slides"] = slides_summary
-        # 色板统计（红线核对用：强调色数量、最大单色占比）
+        # 色板统计（信息性启发式：颜色声明次数，非面积/非门禁，不影响 PASS/error/warning）
         deck_info["palette"] = _palette_stats(deck)
 
     errors = [i for i in issues if i.level == "error"]
@@ -1895,15 +1895,25 @@ _SCHEME_ALIAS = {"tx1": "dk1", "tx2": "dk2", "bg1": "lt1", "bg2": "lt2"}
 
 
 def _palette_stats(deck: G.Pptx, theme_colors: dict | None = None) -> dict:
-    """统计 deck 里各颜色使用次数，判断「多强调色」这条红线有没有被破坏。
+    """统计 deck 里各颜色声明出现次数 —— **信息性启发式，不是门禁**。
 
-    同时认两种写法：
+    它能做什么：同时认两种写法，给出真实的不同色数与占比，避免纯主题色
+    deck 被误报成「不同色 1 种 / 单色 100%」。
       * 字面量 a:solidFill/a:srgbClr —— 直接取 val；
       * 主题色 a:solidFill/a:schemeClr val="accent1|bg2|tx2…" —— 经
-        read_theme_colors 的 clrScheme 映射成实际 hex 再计数（含 alpha 等修饰
-        符时仍按基础色统计；tint/shade 不还原，仅作观感统计用）。
-    只看填充与文字色，不数主题 12 个槽位本身（主题恒有值，统计它没有意义）。
-    输出 top 色与最大单色占比。
+        read_theme_colors 的 theme1.xml clrScheme 映射成实际 hex 再计数
+        （含 alpha 等修饰符时仍按基础色统计；tint/shade 不还原）。
+
+    它不能做什么（不要当硬门禁用，否则会误判/误返工）：
+      * 统计的是「颜色声明出现次数」，不是视觉面积；
+      * 不区分强调色与中性色（黑/白/灰/浅灰四种也能给出 distinct≥3、
+        max_share<50%，却没有任何强调色）；
+      * 别名映射用固定表 tx1→dk1 等、只读 theme1.xml，不按 slide→layout→
+        master 的 clrMap 解析，也不还原 tint/shade；多母版/导入模板可能失真。
+    因此它只用于人工/模型自查配色多样性，**不影响 PASS、error 或 warning**；
+    「每页 ≥3 对比强调色」应回看生成器色板（`PALETTES`）与实际观感，不是
+    靠 distinct 直接判。
+    只看填充与文字色，不数主题 12 个槽位本身。
     """
     resolved_theme = theme_colors if theme_colors is not None else read_theme_colors(deck)
     counts = {}
@@ -1931,9 +1941,12 @@ def _palette_stats(deck: G.Pptx, theme_colors: dict | None = None) -> dict:
             counts[val] = counts.get(val, 0) + 1
             total += 1
     if not total:
-        return {"total_color_uses": 0, "top": [], "max_share": 0.0, "distinct": 0}
+        return {"kind": "info", "total_color_uses": 0, "top": [],
+                "max_share": 0.0, "distinct": 0}
     top = sorted(counts.items(), key=lambda kv: -kv[1])[:8]
     return {
+        "kind": "info",
+        "note": "颜色声明次数启发式（非门禁）；不识别强调色/面积/clrMap，勿据此判 error",
         "total_color_uses": total,
         "top": [{"color": c, "uses": n, "share": round(n / total, 3)} for c, n in top],
         "max_share": round(max(counts.values()) / total, 3),
@@ -1952,9 +1965,10 @@ def print_report(result: dict) -> None:
           f"图表: {len(result['deck'].get('chart_parts', []))}")
     palette = result["deck"].get("palette") or {}
     if palette.get("total_color_uses"):
-        print(f"配色: 不同色 {palette['distinct']} 种，最大单色占比 {palette['max_share']:.0%}")
+        print(f"配色(参考): 不同色声明 {palette['distinct']} 种，最大单色占比 {palette['max_share']:.0%}")
         top = "  ".join(f"{t['color']}×{t['uses']}" for t in palette["top"][:6])
         print(f"      高频色: {top}")
+        print("      提示: 统计的是颜色声明次数(非视觉面积/非门禁)，不据此判 error 或推翻模板")
     print()
 
     if result["deck"].get("slides"):

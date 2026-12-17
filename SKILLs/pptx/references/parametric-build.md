@@ -78,7 +78,7 @@ node "$SKILLS_ROOT/pptx/scripts/build_template.js" spec.json -o deck.pptx --stri
 因此这三条是**判据**（不是建议）：
 
 - **必须**让一页里出现 ≥3 个对比强调色（重点 / 涨跌 / 分类各用一支），**绝不要**退化成单一色系。
-- **最大单色占比 < 50%**（`qa_deck.py` 打印的 `deck.palette.max_share` 就是它）。
+- **最大单色占比 < 50%** 是配色设计目标，靠生成器色板与实际观感核对；`deck.palette.max_share` 仅是颜色声明次数的启发式提示，**不作验收判据**，不据此判失败或推翻模板，细节见 [qa-codes.md](qa-codes.md)。
 - 想换配色就换 `palette` 名或覆盖 `colors`，**不要**把 `accents` 删到 3 个以下 —— `--strict-palette` 会直接报错。
 
 **需要品牌色时**按同结构覆盖：`bg` / `surface` / `ink` / `muted` / `line` / `accents[]` /

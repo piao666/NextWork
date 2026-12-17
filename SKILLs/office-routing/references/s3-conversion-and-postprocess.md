@@ -48,7 +48,7 @@ node "$SKILLS_ROOT/office-base/s3/convert.mjs" layout.html out.docx \
 
 <!-- nextclaw-mod: 2026-11-27 环境自足性已实测修复，故删掉「可能要自己设环境变量」的暗示。
      根因：office-base 原先没有 package.json，两个依赖（@turbodocx/html-to-docx、jszip）
-     只装在仓库根 node_modules，而执行 cwd 是用户工作目录、NODE_PATH 被引擎安全策略剥离，
+     只装在仓库根 node_modules，而执行 cwd 是用户工作目录、继承的 NODE_PATH 可能被宿主剥离，
      convert.mjs 必然 MODULE_NOT_FOUND；Python 探测又裸 import vendored 的 defusedxml，
      双重失败 → 模型只能改写 python-docx 直出。现已：①补 office-base/package.json 进
      构建期依赖安装与 LOBSTERAI_SKILL_NODE_PATH 发布链；②resolveDependency 增技能自身目录；
@@ -58,7 +58,7 @@ node "$SKILLS_ROOT/office-base/s3/convert.mjs" layout.html out.docx \
      pgMar 1440/1797、sectPr 在 body 末、footer1.xml 含 PAGE+NUMPAGES 域、占位符零残留。 -->
 
 **这条命令开箱即用，不需要你准备任何环境。** 依赖已随技能打包，Python 由客户端注入
-（`LOBSTERAI_PYTHON_ROOT`）。**不要设 `NODE_PATH` / `PYTHONPATH`**（引擎会剥离），
+（`LOBSTERAI_PYTHON_ROOT`）。**不要设 `NODE_PATH` / `PYTHONPATH`**（可能被剥离，shim 注入也不可靠），
 **不要 `npm install`**，**不要因为「怕跑不起来」而改用别的生成方式**。
 真跑失败时按 stderr 的门禁名定位，或如实报告环境故障——**绕路不是备选方案**。
 

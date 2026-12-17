@@ -8,7 +8,7 @@ license: Complete terms in LICENSE.txt
 
 > **live 边界（证据受限）**：`excel_read→excel_edit` **非已有 XLSX 通用首选**；仅**简单独立数值/公式/基础格式**、实际接管且 `excel_edit` 操作在真实枚举内才可选 live 并读回核对。打包 App Excel 未验收；headless 仅真实仓库引擎/tracker/exporter 一次性验证≠打包验收；不承诺格式、图表或未触碰内容无退化。仅本应尝试 live、因非保护原因无法完成同一目标才叫 **allowed fallback**；成功 live 自动保存、planned 正常命名不标 fallback。文件级先探查；WPS 私有图片红线不变；占用/超时核对真实错误，不盲重试。
 >
-> **headless 已知限制（2026-12-17 Univer 复核）**：改图表引用的数据/公式后底层公式缓存刷新，但 `chart*.xml` 数值缓存未刷新（`fullCalcOnLoad=1`；Excel/WPS 是否重绘未验收）→默认 planned 并核对。图表源/被引用公式及 DV/CF/筛选/合并/冻结跟随等未验收，相关编辑默认 planned 并验证保留；插行冻结 `ySplit` 未下移、插列可能改 VLOOKUP（样本 `54→华东`）、重命名丢 `docProps/app.xml` 辅助元数据。
+> **headless 已知限制（2026-12-17 Univer 临时复核）**：改被图表引用的值/公式后 `chart*.xml` 缓存未刷新；图表引用、DV/CF/筛选/合并/冻结跟随等未验收，插行/插列/重命名有退化风险→相关编辑默认 planned 并核对。完整限制见 [`live 参考`](references/live-mcp-and-fallback.md)。
 >
 > **证据口径**：仅本次修复一次性验证，非打包 App/Excel/WPS 验收；临时脚本、报告、产物已清理，仓库无可复跑附件，发布前目标宿主须重测。选 live、判降级或写模板前必读 [`live 参考`](references/live-mcp-and-fallback.md)。
 
@@ -45,11 +45,11 @@ license: Complete terms in LICENSE.txt
 
 ## 轮次快照与历史保全（xlsx / docx / pptx）
 
-多轮修改同一工作簿（含首次助手写盘）：每个交付写盘轮前按 `office-base`「轮次快照与历史保全（xlsx / docx / pptx）」留写前快照并逐轮回复实际路径，同轮多次调用不重复编号。命名/冲突/既有备份不覆盖/历史只增不删以该节为唯一规范源。**快照只是写前保护，非版本库/回滚，不豁免不原地覆盖源文件**：文件级默认另存；用户明确要求就地改须先备份且方法允许；实际接管 live 原位自动保存按真实返回读回核对，不标 `_fallback`/【兜底交付】，planned 用正常名。WPS 私有图片、保 part、公式重算不因快照或降级放宽。
+多轮修改同一工作簿（含首次助手写盘）：每个交付写盘轮前按 `office-base`「轮次快照与历史保全（xlsx / docx / pptx）」留写前快照并逐轮回报实际路径，同轮多次调用不重复编号；命名/冲突/既有备份不覆盖/历史只增不删以该节为唯一规范源。**快照只保护，非版本库/回滚，不豁免文件级默认另存或明确就地改前备份**；实际接管 live 原位自动保存按真实返回读回核对，不标 `_fallback`/【兜底交付】，planned 用正常名。WPS 私有图片、保 part、公式重算不因快照或降级放宽。
 
 ## 「不动原始数据」= 范围外 sheet 字节级不动
 
-**本节是「保 part」唯一完整定义**。**三条同时成立才合格**：①任务限定范围（如「只改汇总」「原始数据不许动」）外 sheet 的 XML part 与原文件**逐字节相同**，非语义无损；②相对 `--baseline`，`media`/`cellimages`/`drawings`/`charts` 四类 part 只增不减；③**必须机器验证**，不能靠「能打开」（丢图文件照样能开）。`wb.save()`/`XLSX.writeFile()` 均全量重写，只写认识的 part，会丢 WPS `xl/cellimages.xml`（DISPIMG）、部分绘图锚点、图表。
+**本节是「保 part」唯一完整定义**。合格须三条同时成立：①任务限定范围（如「只改汇总」「原始数据不许动」）外 sheet 的 XML part 与原文件**逐字节相同**（非语义无损；按 [references/part-preserving.md](references/part-preserving.md) 逐 part 比对，`--baseline` 不查）；②相对 `--baseline` 的**防丢件检查通过**（只查保全，不证明字节一致）；③**机器验证**，不靠「能打开」（丢图文件也能开）。`wb.save()`/`XLSX.writeFile()` 全量重写只留认识的 part，会丢 WPS `xl/cellimages.xml`（DISPIMG）、部分绘图锚点、图表。
 
 **三条落地路径**：
 
@@ -59,7 +59,7 @@ license: Complete terms in LICENSE.txt
 | 2 | **zip 级只增不改（保 part 文件级）** | 文件级且含私有部件、图表/绘图等须保全时（含上述 planned，及 `warnings` 为空但 `drawings_count`/`charts_count` 非 0）；验证图表缓存与实际保留。实现必读 [`references/part-preserving.md`](references/part-preserving.md)。 |
 | 3 | `openpyxl` 读改写（文件级） | **仅当**探查确认 `warnings` 为空且 `drawings_count`/`charts_count` 均为 0；不适用于图表或 WPS 私有图片保护。 |
 
-**唯一验证**：`"$PY" "$SKILLS_ROOT/office-base/content_assert.py" "E:/path/out.xlsx" --baseline "E:/path/in.xlsx"`。四类计数只增不减+范围外 part 哈希一致，全过才合格；**`EXIT` 非 0 不得交付**，文件级应改用保图路径重做。可加 `--expect-title "首 sheet 标题片段"`（多 sheet 取首 sheet/总览标题）。
+**唯一验证**：`"$PY" "$SKILLS_ROOT/office-base/content_assert.py" "E:/path/out.xlsx" --baseline "E:/path/in.xlsx"`。**`--baseline` 只查防丢件**：`media`/`drawings`/`charts` 数不减、原 `cellimages.xml` 仍在；**`EXIT` 非0不得交付**，改用保图路径重做。它**不查范围外 part 的逐字节/哈希**，不承诺字节保真；须按 [references/part-preserving.md](references/part-preserving.md) 用 zipfile 逐 part `==`/md5 核对。可加 `--expect-title`（多 sheet 取首 sheet/总览标题）。
 
 ### 与本节相邻但不属于保 part 的两条硬要求
 
@@ -127,11 +127,11 @@ license: Complete terms in LICENSE.txt
 
 ## 公式重算：这条路是死的
 
-上游 `recalc.py` 依赖 LibreOffice（`soffice`）；本机没有且装不上，缓存值算不出，勿运行或找替代 curl 脚本。**无 LibreOffice≠可写死值：派生列一律写公式，红线不因降级放宽**（如 `=H4/G4`、`=SUM(...)`）；写死数字=不会更新的死表。openpyxl 写公式后 `data_only=True` 读回 `None` 正常（仅缺缓存），Excel/WPS 打开会自动重算，不要改写死值或判失败。分母可能0用 `=IFERROR(H4/G4,"")` 或 `=IF(G4=0,"",H4/G4)`，不留 `#DIV/0!`。交付注明：公式格需用 Excel/WPS 打开一次才显示结果。只有本来常量的列（原始销量/销售额）写值。
+上游 `recalc.py` 依赖 LibreOffice（`soffice`）；本机没有且装不上，缓存值算不出，勿运行或找替代 curl 脚本。**无 LibreOffice≠可写死值：派生列一律写公式，红线不因降级放宽**（如 `=H4/G4`、`=SUM(...)`）；写死数字=不会更新的死表。openpyxl 写公式后 `data_only=True` 读回 `None` 仅缺缓存，Excel/WPS 打开会重算，勿改写死值或判失败。分母可能0用 `=IFERROR(H4/G4,"")` 或 `=IF(G4=0,"",H4/G4)`，不留 `#DIV/0!`。交付注明：公式格需用 Excel/WPS 打开一次才显示结果。只有本来常量的列（原始销量/销售额）写值。
 
 ### 读回自检（校验替代）
 
-本机无缓存，自检公式字符串：默认 `data_only=False` 读 `=` 格，统计公式数并逐格核引用/分母保护；派生列公式数0=写死=不合格重出。`#REF!`/`#DIV/0!`/`#VALUE!`/`#NAME?` 本机算不出，只能核引用范围与分母保护；有缓存时再 `data_only=True` 核可读并抽2–3算式手算，说明「公式已读回核对，未做引擎级重算」。详见 [`references/formula-recalc-validation.md`](references/formula-recalc-validation.md)（工作簿含公式、写公式列或读回自检/报错时必读）；有 LibreOffice/旧缓存见 [`references/legacy-recalc.md`](references/legacy-recalc.md)（非本机主路径时读）。
+本机无缓存，自检公式字符串：默认 `data_only=False` 读 `=` 格，统计公式数并逐格核引用/分母保护；派生列公式数0=写死，不合格重出。`#REF!`/`#DIV/0!`/`#VALUE!`/`#NAME?` 本机算不出，只能核引用范围与分母保护；有缓存时再 `data_only=True` 核可读并抽2–3算式手算，说明「公式已读回核对，未做引擎级重算」。详见 [`references/formula-recalc-validation.md`](references/formula-recalc-validation.md)（含公式/写公式列/自检或报错时必读）；有 LibreOffice/旧缓存见 [`references/legacy-recalc.md`](references/legacy-recalc.md)。
 
 ## 插图 anchor：必须 oneCellAnchor + 显式 ext（禁止裸 twoCellAnchor）
 

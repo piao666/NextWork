@@ -98,7 +98,7 @@ node "$SKILLS_ROOT/office-base/s3/convert.mjs" <slug>.layout.html <slug>.docx --
 
 ### 参数（按 signature 取值）
 --font/--font-size: general-doc宋体/21(10.5pt), contract与bid宋体/24(12pt), gongwen仿宋_GB2312/32(16pt); --font-latin均Times New Roman; --orientation均portrait; 另有--title/--footer-html/--header-html(可选)/--base-dir(一般省). --font-size是half-point; --font-latin管w:ascii/w:hAnsi, --font落w:eastAsia; 标题字体不归二者(heading1/2/3写死黑体), 必须跑§4.1. 三档命令/完整参数见references/s3-conversion-and-postprocess.md.
-成功stdout {"ok":true,"bytes":N,"paragraphs":N}退出码0; 失败stderr给失败门禁+原始输出, 退出码1(用法错2). 失败不重试同命令. 开箱即用不备环境: 依赖随技能打包, Python由客户端注入(LOBSTERAI_PYTHON_ROOT); 不设NODE_PATH/PYTHONPATH(引擎剥离), 不npm install, 不因此改用其他生成方式; 真失败按stderr定位或如实报环境故障.
+成功stdout {"ok":true,"bytes":N,"paragraphs":N}退出码0; 失败stderr给失败门禁+原始输出, 退出码1(用法错2). 失败不重试同命令. 开箱即用不备环境: 依赖随技能打包, Python由客户端注入(LOBSTERAI_PYTHON_ROOT); 不设NODE_PATH/PYTHONPATH(均不可靠), 不npm install, 不因此改用其他生成方式; 真失败按stderr定位或如实报环境故障.
 ### 4.1 版式补丁（signature 落不到引擎默认值的六件事）
 六类S2无通道, 必须convert后跑PYTHON="<python>" python "$SKILLS_ROOT/office-routing/scripts/apply-signature.py" out.docx out.docx --signature <id>; 完整字段/开关/JSON/配方见references/s3-conversion-and-postprocess.md.
 1. 页面几何: 按签名写sectPr pgSz/pgMar, 仅唯一sectPr(多个报错不猜分节); 是否需补取决于签名(通用/合同同引擎默认, bid/gongwen要补, 数值见signature).

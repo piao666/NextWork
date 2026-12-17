@@ -41,8 +41,8 @@
  * 色板是评测胜因：内置色板一律 ≥4 个强调色，模板按「分类 / 涨跌 / 重点」分发
  * 不同强调色，绝不做单色系。--strict-palette 会在强调色不足 3 个或非法 hex 时报错。
  *
- * 依赖：pptxgenjs（本技能目录 node_modules 已装）。若 require 失败，用
- *   NODE_PATH=<含 pptxgenjs 的 node_modules> node build_template.js ...
+ * 依赖：pptxgenjs（本技能目录 node_modules 已装，脚本内按 __dirname 解析，
+ * 不依赖 NODE_PATH —— 它可能被宿主剥离，也可能由 shim 注入）。
  */
 
 'use strict';
@@ -51,17 +51,23 @@ const fs = require('fs');
 const path = require('path');
 
 // ---------------------------------------------------------------------------
-// pptxgenjs 载入：优先本目录，其次根 node_modules，最后给 NODE_PATH 提示
+// pptxgenjs 载入：优先本目录，其次根 node_modules，最后给 __dirname 绝对路径提示
 // ---------------------------------------------------------------------------
 function loadPptxgenjs() {
   try {
-    return require('pptxgenjs');
+    // 本脚本所在技能目录的 node_modules（脚本自包含，不依赖 NODE_PATH）
+    return require(path.join(__dirname, '..', 'node_modules', 'pptxgenjs'));
   } catch (err) {
-    throw new Error(
-      `找不到 pptxgenjs（${err.code || err.message}）。它应在 SKILLs/pptx/node_modules 下。` +
-      ' 若装在别处，用 NODE_PATH=<那个 node_modules> node build_template.js 重跑；' +
-      ' 不要现场 npm install（客户端常离线，半装的 node_modules 会让应用起不来）。'
-    );
+    try {
+      return require('pptxgenjs');
+    } catch {
+      throw new Error(
+        `找不到 pptxgenjs（${err.code || err.message}）。它应在 SKILLs/pptx/node_modules 下。` +
+        ' NODE_PATH 可能被环境剥离或由 shim 注入，不要依赖；若在别处执行，' +
+        '请在脚本内用绝对路径 require，或 cp 本脚本旁的依赖解析路径；' +
+        ' 不要现场 npm install（客户端常离线，半装的 node_modules 会让应用起不来）。'
+      );
+    }
   }
 }
 

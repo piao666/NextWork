@@ -27,8 +27,7 @@
 - 每页都要有视觉元素（图片 / 图表 / 图标 / 图形），不做纯文字页。**`build_template.js` 的模板页型已自带视觉元素**（`toc` 的编号块、`stats` 指标卡及 stat-rail、`conclusion` 结论块），属既有合规设计，不要因「看起来像装饰条/纯文字」去否定模板或推翻它改手写；模板覆盖不到所需图形（时间线/矩阵等）才手写 `pptxgenjs`。
 - **色板用 `build_template.js` 的内置套件，首选默认 `teal-exec`** ——
   见入口 SKILL.md 的 [色板（评测胜因，不得改坏）](../SKILL.md#色板评测胜因不得改坏) 与 [Parametric build](../SKILL.md#parametric-build)。不要退化成单色系或 3 色灵感稿。
-- 两条硬约定：**≥3 个对比强调色**、**最大单色占比 <50%**。核对靠 `qa_deck.py` 的
-  `deck.palette` 统计（`max_share` / `distinct` / `top`）。
+- **配色多样性提示（非验收判据）**：目标≥3对比强调色、最大单色占比<50%，硬约定看生成器色板与实际观感；`deck.palette`仅统计颜色声明次数的启发式提示，不是门禁，不据此返工或推翻模板（`distinct`≠强调色数），细则与边界见[qa-codes.md](qa-codes.md)。
 
 > <!-- nextclaw-mod: 2026-12-04 本节原 175 行（含 10 套 3 色灵感表、四页版面选项、
 >      视觉打磨建议）。已把「灵感」迁至 references/design-ideas.md，

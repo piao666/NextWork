@@ -24,6 +24,10 @@ python "$SKILLS_ROOT/pptx/scripts/qa_deck.py" output.pptx
 输出结构化报错（第几页、哪个 shape、和哪个 shape、重叠/溢出多少 EMU），
 **有 error 即退出码 1**，可以直接当 CI 门禁。
 
+### warning 处置边界（防过度返工）
+
+`qa_deck` 只要 **error=0 即达标**；`G2`/`G6`/`G8`/`G9` 等 **warning 不阻断交付**。已用 `build_template.js` 生成且 `error=0` 时，**不得为消除 warning 推翻模板、改写版式或改用手写 pptxgenjs**——最多在 spec 内小改（如换 visual 类型／减字）后重跑；**若用户任务已满足且产物可交付，直接交付并如实报告 warning 数即可**。只有 ① error；② 模板确实覆盖不到所需版式；③ 用户明确要求改版面，才值得改结构或手写。不要陷入「修 warning → 换版式 → 再发现新问题 → 再重做」的循环。
+
 **各代号的判据与阈值明细见 [`qa-codes.md`](qa-codes.md)** ——
 只在看到某个代号想懂它怎么判时才查，日常不用读。三条最常用的：
 

@@ -443,6 +443,128 @@ class WorkbookTextSemanticsTest(_TmpDirTest):
         self._assert_pass(p, "2/2")
 
 
+class FormulaGateTest(_TmpDirTest):
+    """X7 判据 = 单元格有没有 <f>，不是显示缓存有没有文本。
+
+    回归背景：openpyxl 写正常公式不写缓存（<f>B2*C2</f><v></v>，甚至无 <v>），
+    旧实现先看显示文本为空就跳过 → 正确公式被判「0/0 个是公式」FAIL。
+    """
+
+    ALL_IDS = ("X1", "X2", "X2b", "X3", "X4", "X4b", "X5", "X6", "X7")
+
+    def _x7(self, path: Path) -> dict:
+        res = asl.check_sheet(path, asl.DEFAULT_GATE, True, "金额")
+        return next(c for c in res.checks if c["id"] == "X7")
+
+    def _fixture(self, name: str, amount_cells: list[str]) -> Path:
+        shared_xml = _sst(_si("名称"), _si("金额"), _si("华东"), _si("WRITTEN"))
+        rows = [
+            _row(1, _c("A1", t="s", s=1, v="0"), _c("B1", t="s", s=1, v="1")),
+            _row(2, _c("A2", t="s", s=3, v="2"), amount_cells[0]),
+            _row(3, _c("A3", t="s", s=3, v="3"), amount_cells[1]),
+            _row(4, _c("A4", t="s", s=3, v="2"), amount_cells[2]),
+        ]
+        return _write_minimal_xlsx(self.dir / name, rows, shared_xml=shared_xml)
+
+    def test_uncached_formula_counts_as_formula(self) -> None:
+        # openpyxl 风格：<f>B2*C2</f> 无 <v>，显示文本为空
+        p = self._fixture("uncached.xlsx", [
+            _c("B2", s=3, f="1*2"),
+            _c("B3", s=3, f="2*3", v=""),
+            _c("B4", s=3, f="3*4", v="0"),
+        ])
+        x7 = self._x7(p)
+        self.assertEqual(x7["status"], "PASS", x7)
+        self.assertIn("3/3", x7["detail"])
+
+    def test_shared_formula_follower_counts_as_formula(self) -> None:
+        # 共享公式从属格只有 <f t="shared" si="0"/>，自身无文本无缓存
+        p = self._fixture("shared-formula.xlsx", [
+            _c("B2", s=3, f="1*2", v="2"),
+            '<c r="B3" s="3"><f t="shared" si="0"/></c>',
+            '<c r="B4" s="3"><f t="shared" si="0"/><v></v></c>',
+        ])
+        x7 = self._x7(p)
+        self.assertEqual(x7["status"], "PASS", x7)
+        self.assertIn("3/3", x7["detail"])
+
+    def test_mixed_cached_uncached_and_hardcoded_fails(self) -> None:
+        p = self._fixture("mixed.xlsx", [
+            _c("B2", s=3, f="1*2", v="2"),      # 公式+缓存
+            _c("B3", s=3, f="2*3"),              # 公式无缓存
+            _c("B4", s=3, v="99"),               # 写死值
+        ])
+        x7 = self._x7(p)
+        self.assertEqual(x7["status"], "FAIL", x7)
+        self.assertIn("2/3", x7["detail"])
+
+    def test_all_blank_column_fails_not_false_pass(self) -> None:
+        p = self._fixture("blank.xlsx", [
+            _c("B2", s=3),
+            _c("B3", s=3, v=""),
+            _c("B4", s=3),
+        ])
+        x7 = self._x7(p)
+        self.assertEqual(x7["status"], "FAIL", x7)
+        self.assertIn("0/0", x7["detail"])
+
+    def test_uncached_formula_only_fails_nothing_when_other_checks_ignored(self) -> None:
+        p = self._fixture("single-uncached.xlsx", [
+            _c("B2", s=3, f="1*2"),
+            _c("B3", s=3, f="2*3"),
+            _c("B4", s=3, f="3*4"),
+        ])
+        proc = _run_cli(p, "--check-formulas", "--formula-column", "金额")
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn("pass=9 fail=0", proc.stdout)
+
+    def _openpyxl_wb(self, path: Path) -> bool:
+        try:
+            import openpyxl
+        except ImportError:
+            return False
+        wb = openpyxl.Workbook()
+        ws = wb.active
+        ws.append(["名称", "数量", "单价", "金额"])
+        ws.append(["华东", 2, 3, "=B2*C2"])
+        ws.append(["华南", 4, 5, "=B3*C3"])
+        wb.save(path)
+        return True
+
+    def test_openpyxl_uncached_formulas_pass_x7(self) -> None:
+        p = self.dir / "openpyxl-formulas.xlsx"
+        if not self._openpyxl_wb(p):
+            self.skipTest("需要 openpyxl")
+        with zipfile.ZipFile(p) as z:
+            xml = z.read("xl/worksheets/sheet1.xml")
+            root = etree.fromstring(xml)
+            d2 = root.find(f'.//{{{NS}}}c[@r="D2"]')
+            self.assertIsNotNone(d2.find(f"{{{NS}}}f"))
+            self.assertTrue(d2.find(f"{{{NS}}}v") is None
+                            or not (d2.find(f"{{{NS}}}v").text or "").strip())
+        res = asl.check_sheet(p, asl.DEFAULT_GATE, True, "金额")
+        x7 = next(c for c in res.checks if c["id"] == "X7")
+        self.assertEqual(x7["status"], "PASS", x7)
+        self.assertIn("2/2", x7["detail"])
+
+    def test_openpyxl_hardcoded_still_fails_x7(self) -> None:
+        try:
+            import openpyxl
+        except ImportError:
+            self.skipTest("需要 openpyxl")
+        p = self.dir / "openpyxl-hardcoded.xlsx"
+        wb = openpyxl.Workbook()
+        ws = wb.active
+        ws.append(["名称", "数量", "单价", "金额"])
+        ws.append(["华东", 2, 3, 6])
+        ws.append(["华南", 4, 5, 20])
+        wb.save(p)
+        res = asl.check_sheet(p, asl.DEFAULT_GATE, True, "金额")
+        x7 = next(c for c in res.checks if c["id"] == "X7")
+        self.assertEqual(x7["status"], "FAIL", x7)
+        self.assertIn("0/2", x7["detail"])
+
+
 class MalformedSharedStringsTest(_TmpDirTest):
     def _workbook_with_cell(self, name: str, cell_xml: str,
                             shared_xml: str | None) -> Path:

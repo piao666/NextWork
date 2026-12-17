@@ -205,85 +205,16 @@ class Sheet:
         return out
 
 
-class SheetTextError(ValueError):
-    """单元格文本无法按 OOXML 规则解码（共享字符串表缺失/损坏或索引非法）。"""
-
-
-def _rich_text(container) -> str:
-    """按文档顺序拼接 si/is 的直接 <t> 与富文本 <r> 内 <t>。
-
-    只取 <t> 和 <r><t>，跳过 <rPh> 注音与 <phoneticPr> 等非显示内容。
-    lxml 的标签名始终展开为 {namespace}local，因此不依赖 XML 前缀写法。
-    """
-    if container is None:
-        return ""
-    parts = []
-    for child in container:
-        if child.tag == _q("t"):
-            parts.append(child.text or "")
-        elif child.tag == _q("r"):
-            for sub in child:
-                if sub.tag == _q("t"):
-                    parts.append(sub.text or "")
-    return "".join(parts)
-
-
-def load_shared_strings(z: zipfile.ZipFile) -> list[str] | None:
-    """一次读取 xl/sharedStrings.xml，按 <si> 顺序返回文本；部件缺失返回 None。
-
-    富文本多个 <r><t> 按顺序拼接并忽略 <rPh> 注音；合法空字符串保留为空串。
-    表存在但 XML 非法或根元素不对时抛 SheetTextError，不静默当作空表。
-    t="s" 单元格的 <v> 是 0 基下标，xlsxwriter/openpyxl 同此规则。
-    """
-    if "xl/sharedStrings.xml" not in z.namelist():
-        return None
-    try:
-        root = etree.fromstring(z.read("xl/sharedStrings.xml"))
-    except etree.XMLSyntaxError as e:
-        raise SheetTextError(f"xl/sharedStrings.xml 不是合法 XML：{e}") from e
-    if root.tag != _q("sst"):
-        raise SheetTextError(
-            f"xl/sharedStrings.xml 根元素应为 sst，实际为 {root.tag!r}")
-    return [_rich_text(si) for si in root if si.tag == _q("si")]
-
-
-def _shared_string_text(c, shared_strings: list[str] | None) -> str:
-    ref = c.get("r") or "<无r>"
-    v = c.find(_q("v"))
-    if v is None:
-        raise SheetTextError(
-            f"单元格 {ref} 声明 t=\"s\"，但缺少 <v> 共享字符串索引")
-    raw = (v.text or "").strip()
-    if not re.fullmatch(r"[+-]?[0-9]+", raw, re.ASCII):
-        raise SheetTextError(
-            f"单元格 {ref} 的共享字符串索引不是整数：{raw!r}（<v> 原文={v.text!r}）")
-    idx = int(raw)
-    if idx < 0:
-        raise SheetTextError(f"单元格 {ref} 的共享字符串索引为负数：{idx}")
-    if shared_strings is None:
-        raise SheetTextError(
-            f"单元格 {ref} 引用共享字符串索引 {idx}，但包内缺少 xl/sharedStrings.xml")
-    if idx >= len(shared_strings):
-        raise SheetTextError(
-            f"单元格 {ref} 的共享字符串索引越界：{idx}"
-            f"（xl/sharedStrings.xml 只有 {len(shared_strings)} 项）")
-    return shared_strings[idx]
-
-
-def _cell_text(c, shared_strings: list[str] | None = None) -> str:
-    """取单元格显示文本：t=s 查共享池；inlineStr 拼接 run；其余取 <v> 缓存。
-
-    shared_strings 由 load_shared_strings 一次加载后传入；仅在 t="s" 且
-    共享表缺失/索引非法时显式抛 SheetTextError，其他类型保持原取值语义。
-    """
-    t = c.get("t") or ""
-    if t == "inlineStr":
-        is_el = c.find(_q("is"))
-        return _rich_text(is_el if is_el is not None else c)
-    if t == "s":
-        return _shared_string_text(c, shared_strings)
-    v = c.find(_q("v"))
-    return (v.text or "") if v is not None else ""
+# 共享字符串/单元格文本的唯一解析口径在 xlsx_text.py（与 content_assert 共用）。
+# 这里保留 _rich_text / load_shared_strings / _cell_text 等旧名做薄转发，
+# 外部调用方与回归测试不需要改名。
+from xlsx_text import (  # noqa: E402
+    SheetTextError,
+    _rich_text,
+    cell_text as _cell_text,
+    load_shared_strings,
+    shared_string_text as _shared_string_text,
+)
 
 
 def _cell_style(c) -> int | None:
@@ -548,17 +479,26 @@ def check_sheet(path: Path, gate: dict, check_formulas: bool,
             if col_no is None:
                 res.add("X7", False, f"表头找不到「{formula_column}」列")
             else:
+                # 判据以 <f> 为准，不以显示缓存是否非空决定是否参与检查：
+                #   * openpyxl 写公式常不写 <v> 缓存（<f>A2*2</f><v></v> 或直接无 <v>），
+                #     旧实现先看显示文本为空就跳过 → 正确公式被判 0/0 FAIL；
+                #   * 共享公式的从属格只有 <f t="shared" si="N"/>（文本为空）也是公式；
+                #   * 有 <f> 即计入总数且算公式；无 <f> 但有显示文本（写死值/文本）
+                #     计入总数但不算公式；两者都没有才是空单元格，跳过。
                 total = 0
                 with_f = 0
                 for r in data_rows:
                     for col, c in rows.get(r) or []:
                         if col != col_no:
                             continue
+                        has_f = c.find(_q("f")) is not None
+                        if has_f:
+                            total += 1
+                            with_f += 1
+                            continue
                         if not _cell_text(c, shared_strings).strip():
                             continue
                         total += 1
-                        if c.find(_q("f")) is not None:
-                            with_f += 1
                 res.add("X7", total > 0 and with_f == total,
                         f"「{formula_column}」列 {with_f}/{total} 个单元格是公式"
                         "（写死值会在源数据变动后不重算）")

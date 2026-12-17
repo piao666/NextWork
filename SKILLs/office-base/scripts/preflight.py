@@ -19,8 +19,10 @@
      每项独立子进程 import 探测，**带超时**（Windows 无 SIGALRM，用 subprocess
      timeout；挂起的 import 到点 kill，不会拖死整个预检）。defusedxml 额外探
      office-base/vendor 随包副本。
-  ③ Node 侧：node 版本 + require 探测 pptxgenjs/jszip（sharp/react 顺带），
-     NODE_PATH 兜底口径与各 SKILL.md 一致（SKILLs/pptx/node_modules 优先）。
+  ③ Node 侧：node 版本 + pptxgenjs/jszip（sharp/react 顺带）探测。探测口径 =
+     脚本内自包含解析（按技能 node_modules 显式 paths 找包，等同 require(绝对路径)），
+     不靠 NODE_PATH（可能被宿主剥离，也可能由 shim 注入）；裸 require 的可用性
+     记在 bare 字段里仅供参考，不作 available 判据（还受当前目录 node_modules 影响）。
   ④ 系统工具：soffice/msedge（where + 常见安装路径）、PowerPoint/WPS/Excel COM
      （只查注册表 ProgID，**不创建 COM 实例**，快速失败）。
   ⑤ 每项给 available/path/version/error；总耗时目标 <10s（并行探测）。
@@ -178,12 +180,16 @@ def probe_python_modules(pythons: list[dict], timeout: float) -> dict:
 _PROBE_NODE = (
     "const fs = require('fs'), path = require('path');\n"
     "const out={};\n"
-    "for (const name of process.argv.slice(1)) {\n"
-    "  try {\n"
-    "    const m = require(name);\n"
-    # 版本从包目录读 package.json：require.resolve(name+'/package.json') 会被
-    # 新版包的 exports 映射拦下（ERR_PACKAGE_PATH_NOT_EXPORTED），不代表包不可用。
-    "    let dir = path.dirname(require.resolve(name)), version = null;\n"
+    # 探测口径 = 模型脚本实际可用的方式：脚本内绝对路径/__dirname 解析
+    # （paths 显式给技能 node_modules，不依赖 NODE_PATH —— 它可能被宿主剥离，
+    # 也可能由 shim 注入）。同时记录裸 require 是否成功（受 shim 注入、当前目录
+    # node_modules 等解析影响，仅作诊断，不用它当 available 判据）。
+    "const paths = process.argv[2].split(path.delimiter).filter(Boolean);\n"
+    "for (const name of process.argv[1].split(',')) {\n"
+    "  let version = null, resolved = null, bare = false;\n"
+    "  try { resolved = require.resolve(name, { paths }); } catch {}\n"
+    "  if (resolved) {\n"
+    "    let dir = path.dirname(resolved);\n"
     "    for (let i = 0; i < 8; i++) {\n"
     "      const pj = path.join(dir, 'package.json');\n"
     "      if (fs.existsSync(pj)) {\n"
@@ -192,8 +198,17 @@ _PROBE_NODE = (
     "      }\n"
     "      const up = path.dirname(dir); if (up === dir) break; dir = up;\n"
     "    }\n"
-    "    out[name] = {available:true, version, type:typeof m};\n"
-    "  } catch (e) { out[name] = {available:false, error:String(e.code||e.message)}; }\n"
+    "    try { require(resolved); } catch (e) {\n"
+    "      out[name] = {available:false, error:String(e.code||e.message), path:resolved};\n"
+    "      continue;\n"
+    "    }\n"
+    "  }\n"
+    "  try { require(name); bare = true; } catch {}\n"
+    "  if (resolved) {\n"
+    "    out[name] = {available:true, version, type:'loaded-by-path', bare, path:resolved};\n"
+    "  } else {\n"
+    "    out[name] = {available:false, error:'MODULE_NOT_FOUND', bare};\n"
+    "  }\n"
     "}\n"
     "console.log(JSON.stringify(out));\n"
 )
@@ -206,17 +221,17 @@ def probe_node(timeout: float) -> dict:
     rc, so, _ = _run([node, "-v"], timeout)
     info = {"node": {"available": rc == 0, "path": node,
                      "version": so.lstrip("v") if rc == 0 else None}}
-    # NODE_PATH 兜底口径与 SKILL.md 一致：pptx 技能 node_modules 优先，其次 xlsx/仓库根
+    # 探测口径与文档一致：脚本内自包含解析（按技能 node_modules 显式 paths 找包）。
+    # 不再用「自造 NODE_PATH 环境变量跑子进程」的方式 —— 那样测的是注入环境的
+    # 加载能力；真实 exec 可能剥离 NODE_PATH 或由 shim 注入，不能靠它保证可用。
+    # 顺序：pptx 技能 node_modules 优先，其次 xlsx/仓库根。
     node_paths = [str(SKILLS_ROOT / "pptx" / "node_modules"),
                   str(SKILLS_ROOT / "xlsx" / "node_modules"),
                   str(REPO_ROOT / "node_modules")]
-    existing = os.environ.get("NODE_PATH")
-    if existing:
-        node_paths.insert(0, existing)
-    env = dict(os.environ, NODE_PATH=os.pathsep.join(node_paths))
     # Node 侧预算放宽到 max(timeout, 5)：sharp 原生绑定冷加载实测 ~1.4s，
     # 叠加并行负载时 3s 会误杀；Python 模块探测仍用严格 timeout（挂起兜底）。
-    rc, so, se = _run([node, "-e", _PROBE_NODE, *NODE_MODULES], max(timeout, 5.0), env=env)
+    rc, so, se = _run([node, "-e", _PROBE_NODE, ",".join(NODE_MODULES),
+                       os.pathsep.join(node_paths)], max(timeout, 5.0))
     modules = {}
     if rc == 0:
         try:
@@ -226,7 +241,9 @@ def probe_node(timeout: float) -> dict:
     else:
         modules = {"_error": {"available": False, "error": se or f"exit={rc}"}}
     info["modules"] = modules
-    info["node_path_used"] = env["NODE_PATH"]
+    info["resolve_paths"] = node_paths
+    info["how"] = ("按路径解析（脚本内 require(绝对路径) / require.resolve(paths)）；"
+                   "bare=true 表示裸 require 碰巧成功，受 shim 注入或当前目录 node_modules 等解析影响，仅作诊断，不是可用性判据")
     return info
 
 

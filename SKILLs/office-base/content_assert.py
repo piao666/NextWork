@@ -38,7 +38,7 @@
 主文档定位：
     docx -> word/document.xml
     pptx -> ppt/presentation.xml 中的 <p:sldIdLst> 引用的每个 slide*.xml 汇总
-    xlsx -> xl/sharedStrings.xml 的 <t> 汇总（单元格文本实际存于此）
+    xlsx -> 逐单元格可见文本汇总（口径见 xlsx_text.py，与 assert_sheet_layout 共用）
     其余扩展名 -> 报错，不做猜测
 
 用法：
@@ -131,27 +131,29 @@ def _pptx_counts(zf: zipfile.ZipFile):
     return paras, chars
 
 
-def _xlsx_counts(zf: zipfile.ZipFile):
-    """返回 (0, text_chars)。xlsx 无「段落」概念，直接汇总单元格文本。
+def _xlsx_load_shared(zf: zipfile.ZipFile):
+    """读取共享字符串池，口径统一走 xlsx_text（与 assert_sheet_layout 同一份）。"""
+    from xlsx_text import load_shared_strings
 
-    单元格文本有三种落点，必须都算，否则会误判有内容的表为空：
-      1. t="s"        -> 索引，文本在 xl/sharedStrings.xml 的 <t>
-      2. t="inlineStr"-> 文本在该单元格 <is> 的 <t>
-      3. 其余(含 t="str" 与无 t 的数值) -> 文本/数值在该单元格的 <v>
-    纯数值表也算有内容：<v> 非空即计入。
+    return load_shared_strings(zf) or []
+
+
+def _xlsx_counts(zf: zipfile.ZipFile):
+    """返回 (0, text_chars)。xlsx 无「段落」概念，按单元格引用汇总可见文本。
+
+    口径统一走 xlsx_text（与 assert_sheet_layout 共用同一解析器）：
+      * t="s" 按共享池下标取值，只计被单元格实际引用的条目（未引用条目不算）；
+      * 富文本多 run 拼接，跳过 <rPh> 注音；
+      * inlineStr 取 <is>，其余取 <v> 缓存（数值也算有内容）。
+    旧实现汇总整个 sharedStrings.xml 的全部 <t>，未引用条目与注音都会
+    虚增字符数，且与版式门禁口径漂移。
     """
     from lxml import etree
 
+    from xlsx_text import cell_text
+
+    shared = _xlsx_load_shared(zf)
     chars = 0
-
-    # 1. 共享字符串表
-    if "xl/sharedStrings.xml" in zf.namelist():
-        root = etree.fromstring(zf.read("xl/sharedStrings.xml"))
-        for el in root.iter():
-            if _lname(el.tag) == "t":
-                chars += len(el.text or "")
-
-    # 2/3. 各工作表单元格
     for n in zf.namelist():
         if not (n.startswith("xl/worksheets/sheet") and n.endswith(".xml")):
             continue
@@ -159,37 +161,10 @@ def _xlsx_counts(zf: zipfile.ZipFile):
         for c in root.iter():
             if _lname(c.tag) != "c":
                 continue
-            ctype = c.get("t") or ""
-            if ctype == "s":
-                continue  # <v> 是 sharedStrings 索引，不重复计
-            if ctype == "inlineStr":
-                for el in c.iter():
-                    if _lname(el.tag) == "t":
-                        chars += len(el.text or "")
-                continue
-            for el in c:
-                if _lname(el.tag) == "v":
-                    chars += len((el.text or "").strip())
-
+            txt = cell_text(c, shared)
+            if txt:
+                chars += len(txt.strip())
     return 0, chars
-
-
-def _cell_text(c) -> str:
-    """取单元格自身文本（与 _xlsx_counts 同口径，三种落点都认）。
-
-    t="s" 的 <v> 是 sharedStrings 索引，不是文本，返回空串由调用方查表。
-    """
-    from lxml import etree  # noqa: F401  仅保证 lxml 可用；遍历用 iter 不依赖命名空间
-
-    ctype = c.get("t") or ""
-    if ctype == "s":
-        return ""
-    if ctype == "inlineStr":
-        return "".join(el.text or "" for el in c.iter() if _lname(el.tag) == "t")
-    for el in c:
-        if _lname(el.tag) == "v":
-            return (el.text or "").strip()
-    return ""
 
 
 def _xlsx_leading_text(zf: zipfile.ZipFile, limit: int) -> str:
@@ -201,20 +176,14 @@ def _xlsx_leading_text(zf: zipfile.ZipFile, limit: int) -> str:
          （Q3 单价公式版 text_chars=33263 却 leading_text=""，门禁误杀真品）。
       2. sharedStrings 是「首次使用序」的去重池，不是阅读顺序；标题若先出现在
          别的 sheet，池首就可能是别的内容。
-    故改为与 _xlsx_counts 相同的 lxml 口径，按 workbook.xml + rels 解析 sheet
-    真实顺序逐格取文本；t="s" 查共享池，inlineStr/str/数值直接取。
+    故按 workbook.xml + rels 解析 sheet 真实顺序逐格取文本；单元格文本解析
+    统一走 xlsx_text.cell_text（富文本拼接、跳过 rPh、t="s" 查共享池）。
     """
     from lxml import etree
 
-    # 共享字符串池（可能不存在；富文本 <si> 内多个 <r><t> 需拼接）
-    shared: list[str] = []
-    if "xl/sharedStrings.xml" in zf.namelist():
-        root = etree.fromstring(zf.read("xl/sharedStrings.xml"))
-        for si in root:
-            if _lname(si.tag) != "si":
-                continue
-            shared.append("".join(el.text or "" for el in si.iter()
-                                  if _lname(el.tag) == "t"))
+    from xlsx_text import cell_text
+
+    shared = _xlsx_load_shared(zf)
 
     # workbook.xml 的 sheet 顺序 + r:id → 实际 part 路径
     rid_to_target: dict[str, str] = {}
@@ -264,15 +233,7 @@ def _xlsx_leading_text(zf: zipfile.ZipFile, limit: int) -> str:
             for c in row:
                 if _lname(c.tag) != "c":
                     continue
-                txt = _cell_text(c)
-                if not txt and (c.get("t") or "") == "s":
-                    v = next((el for el in c if _lname(el.tag) == "v"), None)
-                    try:
-                        idx = int((v.text or "").strip()) if v is not None else -1
-                    except ValueError:
-                        idx = -1
-                    if 0 <= idx < len(shared):
-                        txt = shared[idx]
+                txt = cell_text(c, shared)
                 if txt:
                     parts.append(txt)
                     total += len(txt) + 1

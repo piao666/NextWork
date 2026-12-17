@@ -25,16 +25,27 @@
 // that make PowerPoint offer to repair the deck: it mends <c:crossesAt val="autoZero"/>, and it
 // throws on a line dash that is not a dash style.
 const fs = require("fs");
+const path = require("path");
 
 // jszip comes with pptxgenjs but is not always installed where a bare require("jszip") finds
-// it, so it is loaded from beside pptxgenjs. Both are found the way any require() in this file
-// would find them: from this file's directory upward, then NODE_PATH and Node's global folders.
-// No search starts at the working directory or the calling script's directory.
+// it, so it is loaded from beside pptxgenjs. NODE_PATH may be stripped or injected by a shim,
+// so never rely on it: resolution is done in-script from this skill's node_modules first
+// (path.join(__dirname, '..', 'node_modules')), then normal require paths.
 function loadJSZip() {
 	try {
-		return require(require.resolve("jszip", { paths: [require.resolve("pptxgenjs")] }));
+		const jszipPath = require.resolve("jszip", {
+			paths: [path.join(__dirname, "..", "node_modules"), __dirname],
+		});
+		return require(jszipPath);
 	} catch {
-		throw new Error(`pptxgenjs and the jszip that comes with it cannot be found from ${__filename}. If pptxgenjs is installed beside your own script, run node with NODE_PATH set to that node_modules folder. Nothing was changed.`);
+		try {
+			const pptxPath = require.resolve("pptxgenjs", {
+				paths: [path.join(__dirname, "..", "node_modules"), __dirname],
+			});
+			return require(require.resolve("jszip", { paths: [pptxPath] }));
+		} catch {
+			throw new Error(`pptxgenjs and the jszip that comes with it cannot be found from ${__filename}. NODE_PATH may be stripped or injected by a shim and is not reliable; require them inside your script by absolute path (or path.join(__dirname, '..', 'node_modules', ...)) instead. Nothing was changed.`);
+		}
 	}
 }
 

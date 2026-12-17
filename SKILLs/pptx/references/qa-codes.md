@@ -64,6 +64,9 @@
 
 ## 校验输出怎么用
 
-`deck.palette` 是**统计报告不是 error 门禁**：
-`max_share` / `distinct` / `top`，统计 slide 内 `a:solidFill` 的颜色：**字面量 `a:srgbClr` 直接取 val；`a:schemeClr`（accent1–6 / bg1 / bg2 / tx1 / tx2 …）按 `theme1.xml` 的 `clrScheme` 映射成实际 hex 再计数**（不数主题 12 个槽位本身）。所以纯主题色（`pres.SchemeColor`）deck 也能得到真实的不同色数与占比，不会被误报成「不同色 1 种、单色 100%」。
-交付前必须读它核对两条硬约定（≥3 对比强调色、最大单色 <50%），超标就回生成器改配色重出。
+`deck.palette` 是**信息性启发式统计，不是 error/warning 门禁**（`kind: "info"`）：
+`max_share` / `distinct` / `top` 统计 slide 内 `a:solidFill` 的**颜色声明次数**——**字面量 `a:srgbClr` 直接取 val；`a:schemeClr`（accent1–6 / bg1 / bg2 / tx1 / tx2 …）按 `theme1.xml` 的 `clrScheme` 映射成实际 hex 再计数**（不数主题 12 个槽位本身）。所以纯主题色（`pres.SchemeColor`）deck 能得到真实的不同色数与占比，不会被误报成「不同色 1 种、单色 100%」。
+
+**它的边界（勿当硬门禁用）**：统计的是出现次数而非视觉面积；不区分强调色与中性色（黑/白/灰/浅灰四种也能给出 `distinct≥3`、`max_share<50%` 却没有任何强调色）；别名按固定表 `tx1→dk1` 映射、只读 `theme1.xml`，不按 slide→layout→master 的 `clrMap` 解析，也不还原 tint/shade，多母版/导入模板可能失真。**`distinct` 不是「强调色数量」**。
+
+**用法**：把它当「配色多样性提示」读，**不因它判 error 或推翻模板/手写重做**；「每页 ≥3 对比强调色、最大单色 <50%」这条硬约定要看生成器色板（`PALETTES`/`accents[]`，`--strict-palette` 校验）和实际观感，不是用 `distinct` 直接判。

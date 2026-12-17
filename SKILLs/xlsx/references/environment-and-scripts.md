@@ -16,7 +16,7 @@ python "$SKILLS_ROOT/office-base/scripts/preflight.py" --json
 |---|---|
 | `python_modules[<解释器>][<模块>].available` | 该解释器上这个包能不能 import |
 | `recommended_python_for` | 哪个解释器带这个模块（**直接给出路径，用那个解释器调用**） |
-| `node.modules` | `xlsx`(SheetJS) / pptxgenjs / jszip / sharp / react 的 `require` 实测 |
+| `node.modules` | `xlsx`(SheetJS) / pptxgenjs / jszip / sharp / react 的实测（按技能 node_modules 显式 paths 解析，等同脚本内绝对路径 require；`bare:true` 只表示裸 require 碰巧成功，受 shim 注入或当前目录 node_modules 等解析影响，仅作诊断，不决定 `available`） |
 | `system` | `soffice` / `msedge` / `pdftoppm` / 三套 Office COM 注册表 |
 
 - **任一解释器可用即算可用**，用 `recommended_python_for` 给的那条路径调用；
