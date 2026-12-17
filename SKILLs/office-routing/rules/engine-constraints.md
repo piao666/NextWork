@@ -59,7 +59,7 @@
 | `color` | ✅ | `#RRGGBB` |
 | `background-color` | ✅ | `#RRGGBB` |
 | `text-decoration` | ✅ | underline |
-| `line-height` | ✅ | 倍数（1.5）或 pt，**不要用 %** |
+| `line-height` | ✅ | 无单位倍数（1.5，四签名均用此）或 pt；`%` 仅同元素内联有 `font-size` 时引擎才换算落地，否则落 `w:line="0"`，**不要用 %** |
 | `margin` | ⚠️ 段落级 | 只在 `<p>` / 标题上生效，写 `margin-top` / `margin-bottom` |
 | `width` / `height` | ✅ | 图片、表格 |
 | `text-indent` | ❌ | **实测无效**（2026-12-01）：pt / px / em 四种写法全试过，`w:ind` 与 `w:firstLine` 命中均为 0。中文首行缩进必须由 `apply-signature.py` 后处理写入 |
@@ -165,7 +165,7 @@ python SKILLs/office-routing/scripts/apply-signature.py out.docx out2.docx --sig
 ```
 [ ] 全文件搜索 display:flex / display:grid / float → 0 命中
 [ ] 全文件搜索 var(-- → 0 命中（signature 的值已展开）
-[ ] 全文件搜索 em; / rem; / %（line-height 除外）→ 0 命中
+[ ] 全文件搜索 em; / rem; / %（仅 line-height 且同元素内联 font-size 时可用；优先无单位倍数）→ 除该合法情况外 0 命中
 [ ] 每张 <img> 都在 <p> 内，src 都是 data:image/...;base64
 [ ] 每个 <img> 的 width ≤ 540px
 [ ] 每个 <img> 的 height ≤ 930px（竖图按 宽×(原高/原宽) 自己先算）

@@ -470,8 +470,8 @@ def resolve_spacing(sig: dict) -> dict:
 def resolve_heading_sizes(sig: dict) -> dict[int, int | None]:
     """签名 → 各级标题字号（half-point；None = 签名未规定，SKIP）。
 
-    取值口径与段距/缩进一致：先看 heading.hN.fontSizePt，缺了再看
-    headingLevelMap 指向的 clause.hN（合同的条款层级）。
+    取值口径与段距/缩进一致（均经 _resolve_heading_node）：有 headingLevelMap
+    显式映射时优先整节点取映射目标（合同为 clause.hN）；无映射才取 heading.hN。
     """
     out: dict[int, int | None] = {}
     for level in (1, 2, 3):

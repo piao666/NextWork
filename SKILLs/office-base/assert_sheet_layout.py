@@ -205,10 +205,83 @@ class Sheet:
         return out
 
 
-def _cell_text(c) -> str:
+class SheetTextError(ValueError):
+    """单元格文本无法按 OOXML 规则解码（共享字符串表缺失/损坏或索引非法）。"""
+
+
+def _rich_text(container) -> str:
+    """按文档顺序拼接 si/is 的直接 <t> 与富文本 <r> 内 <t>。
+
+    只取 <t> 和 <r><t>，跳过 <rPh> 注音与 <phoneticPr> 等非显示内容。
+    lxml 的标签名始终展开为 {namespace}local，因此不依赖 XML 前缀写法。
+    """
+    if container is None:
+        return ""
+    parts = []
+    for child in container:
+        if child.tag == _q("t"):
+            parts.append(child.text or "")
+        elif child.tag == _q("r"):
+            for sub in child:
+                if sub.tag == _q("t"):
+                    parts.append(sub.text or "")
+    return "".join(parts)
+
+
+def load_shared_strings(z: zipfile.ZipFile) -> list[str] | None:
+    """一次读取 xl/sharedStrings.xml，按 <si> 顺序返回文本；部件缺失返回 None。
+
+    富文本多个 <r><t> 按顺序拼接并忽略 <rPh> 注音；合法空字符串保留为空串。
+    表存在但 XML 非法或根元素不对时抛 SheetTextError，不静默当作空表。
+    t="s" 单元格的 <v> 是 0 基下标，xlsxwriter/openpyxl 同此规则。
+    """
+    if "xl/sharedStrings.xml" not in z.namelist():
+        return None
+    try:
+        root = etree.fromstring(z.read("xl/sharedStrings.xml"))
+    except etree.XMLSyntaxError as e:
+        raise SheetTextError(f"xl/sharedStrings.xml 不是合法 XML：{e}") from e
+    if root.tag != _q("sst"):
+        raise SheetTextError(
+            f"xl/sharedStrings.xml 根元素应为 sst，实际为 {root.tag!r}")
+    return [_rich_text(si) for si in root if si.tag == _q("si")]
+
+
+def _shared_string_text(c, shared_strings: list[str] | None) -> str:
+    ref = c.get("r") or "<无r>"
+    v = c.find(_q("v"))
+    if v is None:
+        raise SheetTextError(
+            f"单元格 {ref} 声明 t=\"s\"，但缺少 <v> 共享字符串索引")
+    raw = (v.text or "").strip()
+    if not re.fullmatch(r"[+-]?[0-9]+", raw, re.ASCII):
+        raise SheetTextError(
+            f"单元格 {ref} 的共享字符串索引不是整数：{raw!r}（<v> 原文={v.text!r}）")
+    idx = int(raw)
+    if idx < 0:
+        raise SheetTextError(f"单元格 {ref} 的共享字符串索引为负数：{idx}")
+    if shared_strings is None:
+        raise SheetTextError(
+            f"单元格 {ref} 引用共享字符串索引 {idx}，但包内缺少 xl/sharedStrings.xml")
+    if idx >= len(shared_strings):
+        raise SheetTextError(
+            f"单元格 {ref} 的共享字符串索引越界：{idx}"
+            f"（xl/sharedStrings.xml 只有 {len(shared_strings)} 项）")
+    return shared_strings[idx]
+
+
+def _cell_text(c, shared_strings: list[str] | None = None) -> str:
+    """取单元格显示文本：t=s 查共享池；inlineStr 拼接 run；其余取 <v> 缓存。
+
+    shared_strings 由 load_shared_strings 一次加载后传入；仅在 t="s" 且
+    共享表缺失/索引非法时显式抛 SheetTextError，其他类型保持原取值语义。
+    """
     t = c.get("t") or ""
     if t == "inlineStr":
-        return "".join(x.text or "" for x in c.iter(_q("t")))
+        is_el = c.find(_q("is"))
+        return _rich_text(is_el if is_el is not None else c)
+    if t == "s":
+        return _shared_string_text(c, shared_strings)
     v = c.find(_q("v"))
     return (v.text or "") if v is not None else ""
 
@@ -320,7 +393,8 @@ class Result:
         return [c for c in self.checks if c["status"] == "FAIL"]
 
 
-def detect_header_row(rows: dict, styles: dict, xf_map: dict) -> int | None:
+def detect_header_row(rows: dict, styles: dict, xf_map: dict,
+                      shared_strings: list[str] | None = None) -> int | None:
     """识别表头行：**同一行有 ≥2 个非空单元格**的最上面一行。
 
     为什么不能直接取第 1 行：真实产物常见「大标题在第 1 行、表头在第 3 行」
@@ -328,7 +402,7 @@ def detect_header_row(rows: dict, styles: dict, xf_map: dict) -> int | None:
     表头行的结构特征是「一行里铺开多个列名」，标题行只有一个单元格。
     """
     for r in sorted(rows):
-        cells = [(c, _cell_text(c).strip()) for _c, c in rows[r]]
+        cells = [(c, _cell_text(c, shared_strings).strip()) for _c, c in rows[r]]
         non_empty = [t for _c, t in cells if t]
         if len(non_empty) >= 2:
             return r
@@ -377,7 +451,8 @@ def check_sheet(path: Path, gate: dict, check_formulas: bool,
             res.add("S0", False, f"{name} 没有任何行")
             return res
 
-        header_row = detect_header_row(rows, styles, xf_map)
+        shared_strings = load_shared_strings(z)
+        header_row = detect_header_row(rows, styles, xf_map, shared_strings)
         if header_row is None:
             res.add("S0", False, f"{name} 找不到表头行（没有任何一行有 ≥2 个非空单元格）")
             return res
@@ -386,7 +461,7 @@ def check_sheet(path: Path, gate: dict, check_formulas: bool,
         # --- X1/X2 字体与字号（取表头与数据行的首个有字单元格） -------------
         def font_of(row_no):
             for _col, c in rows.get(row_no) or []:
-                if not _cell_text(c).strip():
+                if not _cell_text(c, shared_strings).strip():
                     continue
                 s = _cell_style(c)
                 if s is None or s not in xf_map:
@@ -467,7 +542,7 @@ def check_sheet(path: Path, gate: dict, check_formulas: bool,
         if check_formulas and formula_column:
             col_no = None
             for _col, c in rows.get(header_row) or []:
-                if formula_column in _cell_text(c):
+                if formula_column in _cell_text(c, shared_strings):
                     col_no = _col
                     break
             if col_no is None:
@@ -479,7 +554,7 @@ def check_sheet(path: Path, gate: dict, check_formulas: bool,
                     for col, c in rows.get(r) or []:
                         if col != col_no:
                             continue
-                        if not _cell_text(c).strip():
+                        if not _cell_text(c, shared_strings).strip():
                             continue
                         total += 1
                         if c.find(_q("f")) is not None:
