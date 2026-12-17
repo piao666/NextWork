@@ -134,15 +134,12 @@ python "$SKILLS_ROOT/office-base/assert_layout.py" <产物.docx> --signature gen
 
 ## 渲染目检工具纪律（跨格式共用）
 
-规定**已按适用规则渲染、需要看图时**如何读取与用工具,本身不新增强制渲染门槛:DOCX/XLSX强制取图按各自技能,PPTX仅原生视觉复核触发时用,不把本节当所有格式每次交付必出图依据。渲染PNG/JPEG逐页目检,**只用`read`直接读图片文件**(多模态可看图;read与write/exec同权限域,工作区产物路径可读):
+只规定**已按适用规则渲染、需要看图时**的读图/用工具,不新增强制门槛:DOCX/XLSX强制取图按各技能,PPTX仅原生视觉复核时用。渲染PNG/JPEG逐页目检,**只用`read`直接读图片文件**:
 ```
 read {"path":"<产物目录>/preview/page-01.png"}
 ```
-**禁止绕路**(均有真实事故):
-- ❌ 把图片base64抄进`view_image` data URI:几十KB base64占满单轮输出触发length截断、任务判未完成;**任何情况下不得手抄base64**。
-- ❌ 起本机HTTP服务再给`view_image`喂URL:SSRF防护拦回环地址。
-- ❌ `view_image`报`not under an allowed directory`后反复重试:其媒体白名单不含工作区产物目录,**换read,不换姿势**。
-- `view_image`仅在图片本来就在其白名单目录(如会话媒体目录)内时才可用。
+**不打扰桌面红线**(本地产物预览/截图):只用各格式专用脚本或**后台无头 CLI**(有预检字段用`system.headless_browser.path`);禁交互式`browser`/`computer-use`、可见/最小化/抢焦点窗口或切桌面;禁为本地产物起`http.server`等本机 HTTP 服务供截图/展示。无可用无头路径则跳过取图,如实写未渲染/未目检,不阻断交付,不冒称视觉通过。
+**禁止绕路**:❌手抄base64进`view_image` data URI(几十KB占满单轮输出,length截断,**任何情况下严禁手抄**);❌起本机HTTP服务喂`view_image` URL(SSRF拦回环);❌`not under an allowed directory`后重试(白名单不含工作区,**换read不换姿势**)。`view_image`仅限图片本在其白名单目录。
 
 ## 并发与 COM 实例纪律（跨格式共用）
 

@@ -90,23 +90,23 @@ license: Complete terms in LICENSE.txt
 3. **选路**：从零纯数据→`openpyxl`/SheetJS；从零有版式→`xlsxwriter` 为主；编辑已有先判 live/planned，**文件级（含 allowed fallback）写代码前必探查**，按 `warnings`/部件计数选保 part 或合格 `openpyxl`。
 4. **快照写盘**：每个交付写盘轮前留快照；文件级默认另存；需保 part 先读 [`references/part-preserving.md`](references/part-preserving.md)；含图片按「插图 anchor」。
 5. **结构验收**：`validate.py`（xlsx 分支只查 XML 良构，**未做 XSD**；上游 `scripts/office/validate.py` 保留但不推荐）+ 文件级/修复产物 `content_assert.py --baseline`（`EXIT` 非0不得交付）+ 公式读回自检与适用版式门禁 X1–X7；可筛选产物解包核 autoFilter/tableParts。
-6. **本体渲染**：渲染自己产物→`read` 看 PNG 逐屏目检→发现问题修生成器→重渲染；结构通过≠观感合格。
+6. **渲染目检**：有可用路径时渲染自己产物→`read` PNG逐屏目检→修生成器→重渲染；无路径跳过并披露；结构通过≠观感合格。
 7. **如实交付**：按实际检查与路径读回写说明；仅 allowed fallback 用首行【兜底交付】模板。
 
-### 产物本体渲染门禁（必做，与结构校验并列）
+### 产物本体渲染门禁（有可用路径时必做，与结构校验并列）
 
-**结构 QA 通过≠观感合格**：`content_assert.py`/`xlsx_probe.py`/读回自检查不出压字、截断、行高不足裁字、插图变形（`xdr:ext cx/cy` 比例不符）、压邻格、估宽挤爆、折行错位、合并格裁字。**交付前必须：渲染自己工作簿→`read` 逐屏看 PNG→发现问题修生成器→重渲染**。只渲染另存的新文件，不回头渲染用户源文件（防 WPS 自动修复动原件）。
+**结构 QA 通过≠观感合格**：`content_assert.py`/`xlsx_probe.py`/读回查不出压字、截断、行高裁字、插图变形、压邻格、估宽挤爆、折行错位、合并格裁字。**交付前：有可用路径则渲染自己工作簿→`read`逐屏看 PNG→修生成器→重渲染；三级均无可用路径则跳过取图并如实披露，不阻断交付**。只渲染另存的新文件，不回头渲染用户源文件（防 WPS 自动修复动原件）。
 
-- 看图用 `read` 读 PNG；`view_image` 拒收工作区路径时换 `read`；**严禁手抄 base64 进参数**（E1 事故，见 `office-base`「渲染目检工具纪律」）。
-- **三级降级（按序探测、如实报级别）**：① **Excel COM→PDF→PNG**（首选本体；Windows PowerShell 5.1 + `office-base/scripts/render_pdf.ps1` + WinRT PDF，勿用 Edge 开 PDF）；② **WPS COM**（`KET.Application`，同上）；③ **Edge headless HTML 等价预览**（非本体，必须标「非本体渲染」，不还原真实行高/字体度量/分页/图片锚点，仅供数据核对，排版仍需 Excel/WPS 确认）。
-- **红线**：只 `Workbook.Close()`，**绝不 `Application.Quit()`**（COM 可能附着用户实例，退出会关窗丢未保存改动）；已有实例只操作自己打开的簿；并发必须 `New-Object` 新建私有实例，禁 `GetActiveObject` 抓共享实例（E2 五连崩，含 KET/WPS）。导 PDF 设 `PageSetup.Zoom=false; FitToPagesWide=1`，只改内存副本、不保存、不改源文件分页。
-- 回复写实际渲染结论（例：导出3 sheet 逐屏目检，修掉 A 列行高不足截断后重导出）；**没渲染别称检查过观感**，声明不超实做（H-5）。**执行渲染前必读 [`references/render-visual-qa.md`](references/render-visual-qa.md)**（COM 代码、脚本参数、降级细节、声明示例）。
+- 看图用 `read` 直接读 PNG（`view_image` 拒工作区路径即换 `read`）；**严禁手抄 base64 进参数**（见 `office-base`「渲染目检工具纪律」）。
+- **三级降级（按序探测、如实报级别）**：① **Excel COM→PDF→PNG**（首选本体；Windows PowerShell 5.1 + `office-base/scripts/render_pdf.ps1` + WinRT PDF，勿用 Edge 开 PDF）；② **WPS COM**（`KET.Application`，同上）；③ **仅后台无头 CLI HTML 等价预览**（取预检 `system.headless_browser.path`；**非本体，必须标「非本体渲染」**，只作数据核对，不还原真实行高/字体/分页/图片锚点，排版仍需 Excel/WPS 确认）。**禁本地产物用交互式 `browser`/桌面工具、可见窗口或起 `http.server` 等本机 HTTP 服务截图**；三级均不可用则按上条跳过披露，不得改用可见窗口。
+- **红线**：只 `Workbook.Close()`，**绝不 `Application.Quit()`**（COM 可能附着用户实例，退出会关窗丢未保存改动）；已有实例只操作自己打开的簿；并发必须 `New-Object` 新建私有实例，禁 `GetActiveObject` 抓共享实例。导 PDF 设 `PageSetup.Zoom=false; FitToPagesWide=1`，只改内存副本、不保存、不改源文件分页。
+- 回复写实际渲染结论；**没渲染别称检查过观感**，声明不超实做（H-5）。**执行前必读 [`references/render-visual-qa.md`](references/render-visual-qa.md)**。
 
 ## 本客户端环境约束（nextclaw 注入）与 Office COM 红线
 
 本节由 nextclaw 团队撰写，不属上游 anthropics/skills 原文。随包 python 有 openpyxl/xlsxwriter 等，无 pandas/markitdown/LibreOffice：`soffice` 装不上→`recalc.py` 恒不可用，公式缓存只能靠 Excel/WPS 打开生成；`markitdown` 未预装用 `openpyxl` 自读；`pandas` 预检，缺时 `openpyxl` 逐行读写。SheetJS 只从零新建纯数据。需解读预检 JSON/缺依赖替代/查脚本参数/抄 SheetJS 示例时必读 [`references/environment-and-scripts.md`](references/environment-and-scripts.md)。
 
-**硬规则：绝不退出 Office COM**：**绝不**创建 Office COM 后调 `Application.Quit()`。Windows 单实例会附着用户正在用的 Excel，退出关窗丢未保存改动；共享实例（含 KET/WPS）并发互扰（E2：0x800706BA 五连崩）。真需 COM 先探测已有实例，只操作自己打开的簿并 `Workbook.Close()`；并发必须 `New-Object` 新建私有实例，仍不写 `Quit()`。细则/执行层拦截见上「产物本体渲染门禁」与 `office-base`「并发与 COM 实例纪律」。
+**硬规则：绝不退出 Office COM**：**绝不**创建 COM 后调 `Application.Quit()`。Windows 单实例会附着用户 Excel，退出关窗丢未保存改动；共享实例（含 KET/WPS）并发互扰（E2：0x800706BA）。真需 COM 只操作自己打开的簿并 `Workbook.Close()`；并发用 `New-Object` 新建私有实例，仍不写 `Quit()`。细则/执行层拦截见上「产物本体渲染门禁」与 `office-base`「并发与 COM 实例纪律」。
 
 ### 改已有 xlsx（文件级路径）：先探查，再动手（强制）
 

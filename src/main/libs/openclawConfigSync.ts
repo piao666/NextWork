@@ -3316,7 +3316,9 @@ export class OpenClawConfigSync {
     return {
       ...commonConfig,
       defaultProfile: BrowserRuntimeProfile.Managed,
-      headless: false,
+      // Managed tools stay off-screen by default. Users can opt into a visible
+      // window for sign-in/CAPTCHA flows in Settings -> Browser.
+      headless: browserWebAccess.headless !== false,
       ...(extraArgs.length > 0 ? { extraArgs } : {}),
     };
   }

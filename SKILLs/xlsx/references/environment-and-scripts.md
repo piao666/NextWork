@@ -17,13 +17,14 @@ python "$SKILLS_ROOT/office-base/scripts/preflight.py" --json
 | `python_modules[<解释器>][<模块>].available` | 该解释器上这个包能不能 import |
 | `recommended_python_for` | 哪个解释器带这个模块（**直接给出路径，用那个解释器调用**） |
 | `node.modules` | `xlsx`(SheetJS) / pptxgenjs / jszip / sharp / react 的实测（按技能 node_modules 显式 paths 解析，等同脚本内绝对路径 require；`bare:true` 只表示裸 require 碰巧成功，受 shim 注入或当前目录 node_modules 等解析影响，仅作诊断，不决定 `available`） |
-| `system` | `soffice` / `msedge` / `pdftoppm` / 三套 Office COM 注册表 |
+| `system` | `soffice` / `msedge` / `headless_browser` / `pdftoppm` / 三套 Office COM 注册表 |
 
 - **任一解释器可用即算可用**，用 `recommended_python_for` 给的那条路径调用；
   只有全部解释器都缺，才走替代路径。
 - **不要裸 `python`**（PATH 上可能是别的解释器）。**系统 python 缺包不代表随包 python 缺包。**
 - **不要现场 `pip install` / `npm install`** —— 客户机常离线。
 - `available:false` 时按替代路径走（见入口「公式重算：这条路是死的」与「读回自检（校验替代）」）。
+- `system.headless_browser` 跨平台探测后台 Chromium 系 CLI（Chrome/Chromium/Edge/Brave），返回 `available`/`name`/`path`/`error`，只查可执行文件、不启动进程。仅当其为 `true` 才可用 `path` 走 XLSX 第三级无头 CLI「非本体渲染」；不可用或执行失败则跳过取图并如实披露，不得改用交互式 `browser`、可见窗口或本机 HTTP 服务。它不是 Excel/WPS 本体渲染；边界与命令见 [`render-visual-qa.md`](render-visual-qa.md)。
 
 **已知的固有限制**（这些不随环境变，可以写死）：
 

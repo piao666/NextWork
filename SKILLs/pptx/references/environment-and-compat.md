@@ -16,7 +16,7 @@
      带日期的实测快照）。保留 2026-11-30 / 2026-12-01 对 pptxgenjs 的校正结论不回退：
      它已装可用，预检只是把「文档断言」换成「每次现测」，防止环境再变时文档误导。 -->
 
-**如何判定（机制，优先于下方快照）**：跑 `python "$SKILLS_ROOT/office-base/scripts/preflight.py" --json`，读 `node.modules`（pptxgenjs/jszip/sharp/react 的 `require` 实测）、`python_modules`（按解释器分列 lxml/openpyxl/PIL/pptx/defusedxml/xlsxwriter/docx）、`system`（soffice/msedge/COM 注册表）。**每项以 `available` 字段为准**；`false` 时走替代路径，不现场安装。Node 模块解析以 `SKILLs/pptx/node_modules` 优先；跨目录执行时**用脚本内绝对路径 require**（`NODE_PATH` 可能被宿主剥离，也可能由 shim 注入，不可依赖；见下方 2026-12-17 校正）。
+**如何判定（机制，优先于下方快照）**：跑 `python "$SKILLS_ROOT/office-base/scripts/preflight.py" --json`，读 `node.modules`（pptxgenjs/jszip/sharp/react 的 `require` 实测）、`python_modules`（按解释器分列 lxml/openpyxl/PIL/pptx/defusedxml/xlsxwriter/docx）、`system`（soffice/msedge/headless_browser/pdftoppm/COM 注册表）。**每项以 `available` 字段为准**；`false` 时走替代路径，不现场安装。Node 模块解析以 `SKILLs/pptx/node_modules` 优先；跨目录执行时**用脚本内绝对路径 require**（`NODE_PATH` 可能被宿主剥离，也可能由 shim 注入，不可依赖；见下方 2026-12-17 校正）。
 
 **最近实测快照（2026-12-02，preflight.py 输出，仅供速读，具体包与解释器以当次预检为准）**：`pptxgenjs` **可用**（`SKILLs/pptx/node_modules/pptxgenjs` 4.0.1，`require` 返回 function）· `sharp` 0.35.5 / `react` 18.3.1 / `jszip` 3.10.2 **可用** · `lxml` 预检可用的运行时**可用**（`scripts/qa_deck.py` 与 `office-base/geometry.py` 只用它）· `python-pptx` / `Pillow` 仅部分候选运行时有（随包 `resources/python-win` 有；用户级只是候选，包清单以 `python_modules` / `recommended_python_for` 为准；`slide_text.py` 是否可跑按预检选带 `python-pptx` 的解释器）· **缩略图 `thumbnail.py` 整链不可用**：本机无 `soffice`，且其 Windows wrapper 的 `socket.AF_UNIX` 路径不可用，与是否装了 `Pillow` 无关，不恢复该路径 · `defusedxml` 各运行时均未装（用 `office-base/vendor/` 副本代替，预检 `_vendor_defusedxml` 项恒可用）· LibreOffice（`soffice`）/ `pdftoppm`（Poppler）**不可用**。
 
@@ -88,7 +88,7 @@
 | `python_modules[<解释器>][<模块>].available` | 该解释器上这个包能不能 import（按解释器分列，两份运行时可能相反） |
 | `recommended_python_for` | 哪个解释器带这个模块（**直接给出路径，用那个解释器调用**） |
 | `node.modules` | `pptxgenjs` / `jszip` / `sharp` / `react` 的实测结果（按技能 node_modules 显式 paths 解析，等同脚本内绝对路径 require；`bare:true` 只表示裸 require 碰巧成功，受 shim 注入或当前目录 node_modules 等解析影响，仅作诊断，不决定 `available`） |
-| `system` | `soffice` / `msedge` / `pdftoppm` / PowerPoint + WPS 的 COM 注册表 |
+| `system` | `soffice` / `msedge` / `headless_browser` / `pdftoppm` / PowerPoint + WPS 的 COM 注册表 |
 
 - **任一解释器可用即算可用**，用 `recommended_python_for` 给的那条路径调用；
   只有全部解释器都缺，才走替代路径。

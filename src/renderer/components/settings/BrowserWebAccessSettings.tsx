@@ -142,6 +142,7 @@ const BrowserWebAccessSettings: React.FC<BrowserWebAccessSettingsProps> = ({
   };
 
   const normalizedHostnameDraft = normalizeBrowserHostnameList([hostnameDraft])[0] ?? '';
+  const headless = value.headless !== false;
   const currentDialogHostnames = hostnameDialogTarget ? value.blockedHostnames : [];
   const canAddHostname = Boolean(
     hostnameDialogTarget
@@ -279,6 +280,31 @@ const BrowserWebAccessSettings: React.FC<BrowserWebAccessSettingsProps> = ({
             </div>
           )}
         />
+
+        {value.displayMode === BrowserDisplayMode.External ? (
+          <SettingRow
+            title={i18nService.t('browserHeadless')}
+            description={i18nService.t('browserHeadlessDescription')}
+            control={(
+              <button
+                type="button"
+                role="switch"
+                aria-checked={headless}
+                aria-label={i18nService.t('browserHeadless')}
+                onClick={() => update({ headless: !headless })}
+                className={`relative inline-flex h-6 w-11 shrink-0 rounded-full transition-colors ${
+                  headless ? 'bg-primary' : 'bg-gray-300 dark:bg-gray-600'
+                }`}
+              >
+                <span
+                  className={`pointer-events-none inline-block h-5 w-5 translate-y-0.5 rounded-full bg-surface shadow-sm transition-transform ${
+                    headless ? 'translate-x-[22px]' : 'translate-x-0.5'
+                  }`}
+                />
+              </button>
+            )}
+          />
+        ) : null}
 
         <SettingRow
           title={i18nService.t('browserCredentialUseModeTitle')}

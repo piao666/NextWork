@@ -23,8 +23,9 @@
      脚本内自包含解析（按技能 node_modules 显式 paths 找包，等同 require(绝对路径)），
      不靠 NODE_PATH（可能被宿主剥离，也可能由 shim 注入）；裸 require 的可用性
      记在 bare 字段里仅供参考，不作 available 判据（还受当前目录 node_modules 影响）。
-  ④ 系统工具：soffice/msedge（where + 常见安装路径）、PowerPoint/WPS/Excel COM
-     （只查注册表 ProgID，**不创建 COM 实例**，快速失败）。
+  ④ 系统工具：soffice/msedge/headless_browser（PATH + 各平台常见安装路径，只查文件与
+     执行权限，不启动窗口）、PowerPoint/WPS/Excel COM（只查注册表 ProgID，**不创建
+     COM 实例**，快速失败）。
   ⑤ 每项给 available/path/version/error；总耗时目标 <10s（并行探测）。
 
 退出码：0 预检完成（个别项不可用也在 JSON 里报，不算脚本失败）/ 1 参数错误。
@@ -259,6 +260,82 @@ def _which_with_fallbacks(name: str, extra: list[str]) -> dict:
     return {"available": False, "path": None, "error": "where/常见路径均未找到"}
 
 
+def _headless_browser_specs(platform: str | None = None, env: dict | None = None) -> list:
+    """返回 (name, PATH 命令, 绝对路径) 候选；仅用于 CLI 截图，不包括 GUI 自动化。"""
+    platform = platform or sys.platform
+    env = os.environ if env is None else env
+    if platform == "darwin":
+        return [
+            ("Google Chrome", [], [
+                "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+            ]),
+            ("Chromium", [], ["/Applications/Chromium.app/Contents/MacOS/Chromium"]),
+            ("Microsoft Edge", [], [
+                "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+            ]),
+            ("Brave Browser", [], [
+                "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser",
+            ]),
+        ]
+    if platform.startswith("win"):
+        pf = env.get("ProgramFiles", r"C:\Program Files")
+        pf86 = env.get("ProgramFiles(x86)", r"C:\Program Files (x86)")
+        local = env.get("LOCALAPPDATA", "")
+        chrome_paths = [
+            rf"{pf}\Google\Chrome\Application\chrome.exe",
+            rf"{pf86}\Google\Chrome\Application\chrome.exe",
+        ]
+        if local:
+            chrome_paths.append(rf"{local}\Google\Chrome\Application\chrome.exe")
+        return [
+            ("Microsoft Edge", ["msedge"], [
+                rf"{pf86}\Microsoft\Edge\Application\msedge.exe",
+                rf"{pf}\Microsoft\Edge\Application\msedge.exe",
+            ]),
+            ("Google Chrome", ["chrome"], chrome_paths),
+            ("Brave Browser", [], [rf"{pf}\BraveSoftware\Brave-Browser\Application\brave.exe"]),
+        ]
+    # Linux 及其他 POSIX 桌面：只探测已知 Chromium CLI，不调用桌面 session。
+    return [
+        ("Google Chrome", ["google-chrome", "google-chrome-stable"], [
+            "/opt/google/chrome/chrome",
+        ]),
+        ("Chromium", ["chromium", "chromium-browser"], [
+            "/usr/bin/chromium", "/snap/bin/chromium",
+        ]),
+        ("Microsoft Edge", ["microsoft-edge", "microsoft-edge-stable"], [
+            "/opt/microsoft/msedge/msedge",
+        ]),
+        ("Brave Browser", ["brave-browser"], [
+            "/opt/brave.com/brave/brave",
+        ]),
+    ]
+
+
+def _is_executable_file(path: str) -> bool:
+    candidate = Path(path)
+    if not candidate.is_file():
+        return False
+    return os.name == "nt" or os.access(str(candidate), os.X_OK)
+
+
+def _find_headless_browser(platform: str | None = None, env: dict | None = None,
+                           which=None, is_executable=None) -> dict:
+    """仅探测可执行文件，不启动浏览器；返回路径供 xlsx 第三级 CLI 直接调用。"""
+    which = shutil.which if which is None else which
+    is_executable = _is_executable_file if is_executable is None else is_executable
+    for name, commands, paths in _headless_browser_specs(platform, env):
+        for command in commands:
+            hit = which(command)
+            if hit and is_executable(hit):
+                return {"available": True, "name": name, "path": hit, "error": None}
+        for path in paths:
+            if path and is_executable(path):
+                return {"available": True, "name": name, "path": path, "error": None}
+    return {"available": False, "name": None, "path": None,
+            "error": "未找到受支持的无头 Chromium CLI 浏览器"}
+
+
 def probe_system(timeout: float) -> dict:
     out = {}
     pf = os.environ.get("ProgramFiles", r"C:\Program Files")
@@ -273,6 +350,8 @@ def probe_system(timeout: float) -> dict:
         rf"{pf}\Microsoft\Edge\Application\msedge.exe",
     ])
     out["pdftoppm"] = _which_with_fallbacks("pdftoppm", [])
+    # 跨平台 CLI 探测只是可用性线索，不弹窗、不创建浏览器/COM 实例。
+    out["headless_browser"] = _find_headless_browser()
     # COM：只查注册表 ProgID 注册，不创建实例（创建会附着用户正在用的 Office）
     if os.name == "nt":
         import winreg

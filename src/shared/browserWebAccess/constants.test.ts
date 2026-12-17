@@ -126,6 +126,16 @@ describe('browser web access constants', () => {
     }).displayMode).toBe(BrowserDisplayMode.InApp);
   });
 
+  test('runs managed browser headless by default and preserves an explicit visible opt-out', () => {
+    expect(normalizeBrowserWebAccessConfig(undefined).headless).toBe(true);
+    expect(normalizeBrowserWebAccessConfig({
+      displayMode: BrowserDisplayMode.External,
+    }).headless).toBe(true);
+    expect(normalizeBrowserWebAccessConfig({ headless: false }).headless).toBe(false);
+    expect(normalizeBrowserWebAccessConfig({ headless: true }).headless).toBe(true);
+    expect(normalizeBrowserWebAccessConfig({ headless: 'false' as never }).headless).toBe(true);
+  });
+
   test('defaults saved login use to per-use approval and preserves an explicit policy', () => {
     expect(normalizeBrowserWebAccessConfig(undefined).credentialUseMode).toBe(
       BrowserCredentialUseMode.AlwaysAsk,

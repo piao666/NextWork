@@ -184,7 +184,8 @@ export interface BrowserWebAccessConfig {
   credentialSaveMode: BrowserCredentialSaveModeValue;
   executablePath?: string;
   cdpUrl?: string;
-  headless?: boolean;
+  /** Keep the managed browser off-screen unless the user explicitly needs manual interaction. */
+  headless: boolean;
   attachOnly?: boolean;
   remoteCdpTimeoutMs?: number;
   remoteCdpHandshakeTimeoutMs?: number;
@@ -304,6 +305,7 @@ export const defaultBrowserWebAccessConfig: BrowserWebAccessConfig = {
   browserEnabled: true,
   profileMode: BrowserProfileMode.Managed,
   displayMode: BrowserDisplayMode.External,
+  headless: true,
   networkMode: BrowserNetworkMode.ProxyCompatible,
   followGlobalProxy: true,
   allowedHostnames: [],
@@ -580,6 +582,9 @@ export const normalizeBrowserWebAccessConfig = (
     browserEnabled: value?.browserEnabled ?? defaultBrowserWebAccessConfig.browserEnabled,
     profileMode,
     displayMode,
+    headless: typeof value?.headless === 'boolean'
+      ? value.headless
+      : defaultBrowserWebAccessConfig.headless,
     networkMode,
     followGlobalProxy: value?.followGlobalProxy ?? defaultBrowserWebAccessConfig.followGlobalProxy,
     allowedHostnames: normalizeBrowserHostnameList(value?.allowedHostnames),

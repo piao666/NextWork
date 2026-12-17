@@ -4108,6 +4108,7 @@ describe('OpenClawConfigSync runtime config output', () => {
         browserEnabled: true,
         profileMode: BrowserProfileMode.User,
         displayMode: browserDisplayMode,
+        headless: false,
         networkMode: BrowserNetworkMode.Strict,
         followGlobalProxy: true,
         allowedHostnames: ['https://Localhost:8443/path'],
@@ -4269,6 +4270,7 @@ describe('OpenClawConfigSync runtime config output', () => {
       mode: 'directory',
     });
     expect(searchDisabledConfig.tools.web.search).toEqual({ enabled: false });
+    expect(searchDisabledConfig.browser.headless).toBe(true);
 
     browserDisplayMode = BrowserDisplayMode.InApp;
     let browserCallbackUrl: string | null = 'http://127.0.0.1:3210/browser/tool';
@@ -4342,7 +4344,7 @@ describe('OpenClawConfigSync runtime config output', () => {
     const fallbackConfig = JSON.parse(fs.readFileSync(configPath, 'utf8'));
     expect(fallbackConfig.browser).toMatchObject({
       defaultProfile: BrowserRuntimeProfile.Managed,
-      headless: false,
+      headless: true,
     });
 
     browserDisplayMode = BrowserDisplayMode.External;
