@@ -486,6 +486,90 @@ def t10_g12_truth_recompute():
           [i["title"] for i in g12b])
 
 
+def t11_palette_scheme():
+    """T11 配色统计解析 schemeClr：纯主题色 deck 不再误报「不同色 1 种/单色 100%」。
+
+    规范要求颜色一律 pres.SchemeColor（pptxgenjs），此前 _palette_stats 只认
+    字面量 srgbClr，纯主题色 deck 会把全部填充/文字色都漏掉。
+    """
+    p = _FIXTURES / "t11_palette_scheme.pptx"
+    # 一页三个形状，填充分别用 accent1/accent2/文字用 accent3 —— 全是 schemeClr（无任何 srgbClr）。
+    # 主题 theme1.xml 的 clrScheme 给定映射（与 pptxgenjs apply_theme 产物同结构）。
+    theme = ('<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+             '<a:theme xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" name="T">'
+             '<a:themeElements><a:clrScheme name="T">'
+             '<a:dk1><a:srgbClr val="0F172A"/></a:dk1>'
+             '<a:lt1><a:srgbClr val="FFFFFF"/></a:lt1>'
+             '<a:dk2><a:srgbClr val="64748B"/></a:dk2>'
+             '<a:lt2><a:srgbClr val="F8FAFC"/></a:lt2>'
+             '<a:accent1><a:srgbClr val="0F766E"/></a:accent1>'
+             '<a:accent2><a:srgbClr val="D97706"/></a:accent2>'
+             '<a:accent3><a:srgbClr val="7C3AED"/></a:accent3>'
+             '<a:accent4><a:srgbClr val="3B82A0"/></a:accent4>'
+             '<a:accent5><a:srgbClr val="B94A55"/></a:accent5>'
+             '<a:accent6><a:srgbClr val="0D9488"/></a:accent6>'
+             '<a:hlink><a:srgbClr val="0891B2"/></a:hlink>'
+             '<a:folHlink><a:srgbClr val="64748B"/></a:folHlink>'
+             '</a:clrScheme><a:fontScheme name="T">'
+             '<a:majorFont><a:latin typeface="Arial"/><a:ea typeface="微软雅黑"/>'
+             '<a:cs typeface=""/></a:majorFont>'
+             '<a:minorFont><a:latin typeface="Arial"/><a:ea typeface="微软雅黑"/>'
+             '<a:cs typeface=""/></a:minorFont></a:fontScheme>'
+             '<a:fmtScheme name="T"><a:fillStyleLst/>'
+             '<a:lnStyleLst/><a:effectStyleLst/><a:bgFillStyleLst/>'
+             '</a:fmtScheme></a:themeElements></a:theme>')
+    # 三个带纯主题色填充的方框（用 a:solidFill/a:schemeClr）；a:prstGeom 用 rect。
+    def scheme_sp(sid, name, x, y, cx, cy, scheme, text=""):
+        run = (f'<a:r><a:rPr lang="en-US" sz="1400"><a:solidFill>'
+               f'<a:schemeClr val="{scheme}"/></a:solidFill>'
+               f'<a:latin typeface="Arial"/><a:ea typeface="微软雅黑"/></a:rPr>'
+               f'<a:t>{text}</a:t></a:r>') if text else ""
+        return (f'<p:sp><p:nvSpPr><p:cNvPr id="{sid}" name="{name}"/><p:cNvSpPr/>'
+                f'<p:nvPr/></p:nvSpPr><p:spPr><a:xfrm><a:off x="{x}" y="{y}"/>'
+                f'<a:ext cx="{cx}" cy="{cy}"/></a:xfrm>'
+                f'<a:prstGeom prst="rect"><a:avLst/></a:prstGeom>'
+                f'<a:solidFill><a:schemeClr val="{scheme}"/></a:solidFill></p:spPr>'
+                f'<p:txBody><a:bodyPr/><a:lstStyle/><a:p>{run}</a:p></p:txBody></p:sp>')
+    shapes = (scheme_sp(2, "a1", 914400, 914400, 1371600, 1371600, "accent1")
+              + scheme_sp(3, "a2", 2286000, 914400, 1371600, 1371600, "accent2")
+              + scheme_sp(4, "a3", 3657600, 914400, 1371600, 1371600, "accent3")
+              + _sp(5, "body", 914400, 3200400, 4114800, 914400, "说明文字"))
+    build_deck(p, [{"shapes": shapes}])
+    # 手工补 theme1.xml（build_deck 不带主题；G 系检查不依赖它，palette 映射需要它）
+    with zipfile.ZipFile(p, "r") as zin:
+        items = {n: zin.read(n) for n in zin.namelist()}
+    items["ppt/theme/theme1.xml"] = theme.encode("utf-8")
+    with zipfile.ZipFile(p, "w", zipfile.ZIP_DEFLATED) as zout:
+        for n, data in items.items():
+            zout.writestr(n, data)
+    r = run_qa(p)
+    pal = r["deck"]["palette"]
+    check("T11a schemeClr 被解析成主题 hex（不同色 ≥3，不再只有字面量）",
+          pal["distinct"] >= 3,
+          f"distinct={pal['distinct']} top={[t['color'] for t in pal['top']][:5]}")
+    check("T11b 三个 accent 都出现在 top 里（0F766E/D97706/7C3AED）",
+          {"0F766E", "D97706", "7C3AED"} <= {t["color"] for t in pal["top"]},
+          str([t["color"] for t in pal["top"]]))
+
+    # 反例：纯字面量 srgbClr 仍应按老逻辑统计（不因改造丢字面量）
+    p2 = _FIXTURES / "t11_palette_srgb.pptx"
+    def srgb_sp(sid, name, x, y, cx, cy, hexv):
+        return (f'<p:sp><p:nvSpPr><p:cNvPr id="{sid}" name="{name}"/><p:cNvSpPr/>'
+                f'<p:nvPr/></p:nvSpPr><p:spPr><a:xfrm><a:off x="{x}" y="{y}"/>'
+                f'<a:ext cx="{cx}" cy="{cy}"/></a:xfrm>'
+                f'<a:prstGeom prst="rect"><a:avLst/></a:prstGeom>'
+                f'<a:solidFill><a:srgbClr val="{hexv}"/></a:solidFill></p:spPr>'
+                f'<p:txBody><a:bodyPr/><a:lstStyle/><a:p/></p:txBody></p:sp>')
+    shapes2 = (srgb_sp(2, "s1", 914400, 914400, 1371600, 1371600, "112233")
+               + srgb_sp(3, "s2", 2286000, 914400, 1371600, 1371600, "445566"))
+    build_deck(p2, [{"shapes": shapes2}])
+    r2 = run_qa(p2)
+    pal2 = r2["deck"]["palette"]
+    check("T11c 纯 srgbClr 仍被统计（112233/445566）",
+          {"112233", "445566"} <= {t["color"] for t in pal2["top"]},
+          str([t["color"] for t in pal2["top"]]))
+
+
 def main():
     _FIXTURES.mkdir(parents=True, exist_ok=True)
     print(f"fixture 目录: {_FIXTURES}")
@@ -498,6 +582,7 @@ def main():
     t7_g6_decor()
     t8_real_regression()
     t10_g12_truth_recompute()
+    t11_palette_scheme()
     print()
     if _FAILURES:
         print(f"SELFTEST FAIL：{len(_FAILURES)} 项未过：{_FAILURES}")

@@ -53,6 +53,7 @@ spec:layout(wide默认|16x9),meta{title,author,company,subject,footer},palette(�
 - 换色改palette/colors,**勿把accents删至<3**(--strict-palette报错).品牌色同结构覆盖bg/surface/ink/muted/line/accents[]/up/down/warn/dark{bg,ink,muted},全6位hex不带#.
 
 硬判据另见[Avoid](#avoid-common-mistakes):**每页须有视觉元素(图/表/图标/图形),不做纯文字页;首选默认teal-exec,不退单色/3色灵感**.卡片/留白听Avoid.
+**模板自带版式即合规,勿为风格不满推翻模板**:`build_template.js` 的七种页型已满足「每页有视觉元素」与 Avoid——`toc` 的编号块、`stats` 的指标卡(含 stat-rail 色条)、`conclusion` 的结论块都算视觉元素,属模板既有设计,不适用「NEVER decorative accent stripes / text-only」去否定;**不得**因「模板做不到更好看」改用手写 pptxgenjs。仅**模板覆盖不到该版式**(需时间线/证据链/矩阵等模板外图形)或模板 run 报 error 时才手写,且须先整篇读 [pptxgenjs-guide.md](references/pptxgenjs-guide.md)。
 
 ## Delivery bottom lines (no generation path may go below these)
 
@@ -67,7 +68,7 @@ spec:layout(wide默认|16x9),meta{title,author,company,subject,footer},palette(�
 
 ## Creating with pptxgenjs - gotchas
 
-pptxgenjs 4.0.1已装直接require(`SKILLs/pptx/node_modules`);MODULE_NOT_FOUND用`NODE_PATH=该目录`;勿npm install(离线半装使应用起不来).**手写/改pptxgenjs,加模板外页型,报损坏/validate失败必先整篇读[pptxgenjs-guide.md](references/pptxgenjs-guide.md)并逐条照做;全部gotchas/坏档禁区以该文为准.** 入口高频红线:
+pptxgenjs 4.0.1已装直接require(`SKILLs/pptx/node_modules`);**本机 exec 环境会剥离 `NODE_PATH`(它在引擎 host-env 拦截名单里,`NODE_PATH=... node` 前缀无效)** —— 脚本不在技能目录时用**脚本内绝对路径 require**: `require('/…/SKILLs/pptx/node_modules/pptxgenjs')`(同 apply_theme.js 用 `__dirname` 解析);勿npm install(离线半装使应用起不来).**手写/改pptxgenjs,加模板外页型,报损坏/validate失败必先整篇读[pptxgenjs-guide.md](references/pptxgenjs-guide.md)并逐条照做;全部gotchas/坏档禁区以该文为准.** 入口高频红线:
 - 先pres.layout(默认LAYOUT_16x9=10"x5.625"非13.3";WIDE=13.3"x7.5"),越界坐标写出但不在页上.颜色仅6位hex不带#/不用8位否则坏档;transparency(0-100)与opacity(0-1)区分;options/shadow勿共享;shadow offset>=0;每输出new pptxgen().
 - bullet:true勿字面•;每项除末项breakLine;无placeholder每个addText设isTextBox:true;齐边margin:0;备注addNotes.
 - 图表优先原生addChart(趋势线/误差线补series/OOXML;仅PowerPoint无原生形态才图片);堆叠柱条dataLabelPosition仅ctr/inEnd/inBase(outEnd坏档);次坐标组合同给valAxes/catAxes各2项,否则丢图报损坏.
@@ -143,6 +144,7 @@ ppt_edit仅**十三操作**(逐字枚举,不承诺枚举外):文本set_text(换�
 
 仅触发原生或实际已渲染才据实图与几何报告修,且只重渲染受影响页/失败项;不做仪式渲染,不因首次交付强制.始终改生成器/源文件重跑qa_deck,不做"看->猜->改->看"无界循环.
 **交付前必跑** `python "$SKILLS_ROOT/pptx/scripts/qa_deck.py" output.pptx`:串S1/S2,G1-G12,C1;**有error退1**,必须修完全部error,不得只跑部分冒充已QA.代号查[qa-codes.md](references/qa-codes.md).门槛:G6 <10pt warning不阻断(装饰白名单);G7 >24pt error(标题/大字报不判上限);G12真值复算需--truth,**涉百分比/比率交付必须带**;G11仅查内部自洽,错值入真值源.参数/自定义签名(如28pt正文extends:"general-deck"改qaGate.maxBodyFontPt;CLI --min/max-font-pt优先)见[qa-manual.md](references/qa-manual.md).零额外依赖仅标准库+lxml;**指定解释器**:PATH python可能缺包,用preflight recommended_python_for/随包resources/python-win/python.exe;缺lxml换解释器,**不pip install**.
+**warning 处置边界(防过度返工)**:`qa_deck` 只要 **error=0 即达标**;G2/G6/G8/G9 等 **warning 不阻断交付**。已用 `build_template.js` 生成且 error=0 时,**不得为消除 warning 推翻模板、改写版式或改用手写 pptxgenjs**——最多在 spec 内小改(如换 visual 类型/减字)后重跑;**若用户任务已满足且产物可交付,直接交付并如实报 warning 数即可**。只有:① error;② 模板确实覆盖不到所需版式;③ 用户明确要求改版面 —— 才值得改结构/手写。不要陷入「修 warning → 换版式 → 再发现新问题 → 再重做」的循环。
 
 ### Content QA (required)
 

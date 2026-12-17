@@ -65,5 +65,5 @@
 ## 校验输出怎么用
 
 `deck.palette` 是**统计报告不是 error 门禁**：
-`max_share` / `distinct` / `top`，只数 slide 内 `a:solidFill/a:srgbClr`，不数主题槽位。
+`max_share` / `distinct` / `top`，统计 slide 内 `a:solidFill` 的颜色：**字面量 `a:srgbClr` 直接取 val；`a:schemeClr`（accent1–6 / bg1 / bg2 / tx1 / tx2 …）按 `theme1.xml` 的 `clrScheme` 映射成实际 hex 再计数**（不数主题 12 个槽位本身）。所以纯主题色（`pres.SchemeColor`）deck 也能得到真实的不同色数与占比，不会被误报成「不同色 1 种、单色 100%」。
 交付前必须读它核对两条硬约定（≥3 对比强调色、最大单色 <50%），超标就回生成器改配色重出。

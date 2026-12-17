@@ -635,16 +635,25 @@ class DeckBuilder {
         const bodyTxt = String(it.body || '');
         const innerX = x + 0.22;
         const innerW = cw - 0.44;
-        const titleFit = fitSize([titleTxt], innerW, ch * 0.34, 15, 10);
+        // 标题 / 正文两块文本框几何必须不相交（qa_deck G2 会查这一条）。
+        // 旧写法标题 y+0.2 高 ch*0.34、正文 y+0.4ch 起，ch<3.33 时标题底边
+        // 越过正文顶边（默认 4.8" 高、2×2 卡 ch=2.28 → 重叠 0.063"），
+        // 用只要 cards 就必报 4 条 G2 warning。改为标题定高、正文从其下 0.06" 起。
+        const padTop = 0.2;
+        const padBottom = 0.16;
+        const titleH = Math.max(0.26, Math.min(ch * 0.34, ch - padTop - padBottom - 0.06 - 0.3));
+        const bodyY = y + padTop + titleH + 0.06;
+        const bodyH = Math.max(0.24, ch - (padTop + titleH + 0.06) - padBottom);
+        const titleFit = fitSize([titleTxt], innerW, titleH, 15, 10);
         slide.addText(titleTxt, {
-          x: this.u(innerX), y: this.u(y + 0.2), w: this.u(innerW), h: this.u(ch * 0.34),
+          x: this.u(innerX), y: this.u(y + padTop), w: this.u(innerW), h: this.u(titleH),
           fontSize: this.pt(titleFit.size), bold: true, color: accent, margin: 0,
           isTextBox: true, valign: 'top', objectName: `card-title-${i + 1}`, wrap: true,
         });
         if (bodyTxt) {
-          const bodyFit = fitSize([bodyTxt], innerW, ch * 0.5, 11, 8);
+          const bodyFit = fitSize([bodyTxt], innerW, bodyH, 11, 8);
           slide.addText(bodyTxt, {
-            x: this.u(innerX), y: this.u(y + ch * 0.4), w: this.u(innerW), h: this.u(ch * 0.5),
+            x: this.u(innerX), y: this.u(bodyY), w: this.u(innerW), h: this.u(bodyH),
             fontSize: this.pt(bodyFit.size), color: this.palette.muted, margin: 0,
             isTextBox: true, valign: 'top', objectName: `card-body-${i + 1}`, wrap: true,
           });

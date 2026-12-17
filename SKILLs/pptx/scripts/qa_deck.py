@@ -1859,12 +1859,53 @@ def _count_by_code(issues) -> dict:
     return dict(sorted(out.items()))
 
 
-def _palette_stats(deck: G.Pptx) -> dict:
-    """统计 deck 里各 srgbClr 的使用次数，判断「多强调色」这条红线有没有被破坏。
+def read_theme_colors(deck: G.Pptx) -> dict:
+    """读主题 clrScheme 的槽位→hex 映射（dk1/lt1/dk2/lt2/accent1-6/hlink/folHlink）。
 
-    只看填充与文字色（a:solidFill 里的 a:srgbClr），不看主题定义——主题里
-    12 个槽位恒有值，统计它没有意义。输出 top 色与最大单色占比。
+    规范要求颜色一律用主题色槽（pptxgenjs 的 SchemeColor），若统计只认字面量
+    srgbClr，纯主题色 deck 会被误报成「不同色 1 种 / 单色 100%」。这里一次读
+    theme1.xml 供解析 schemeClr 用。
     """
+    out = {}
+    if "ppt/theme/theme1.xml" not in deck.names:
+        return out
+    try:
+        root = etree.fromstring(deck.z.read("ppt/theme/theme1.xml"))
+    except etree.XMLSyntaxError:
+        return out
+    for scheme in root.iter(f"{{{A}}}clrScheme"):
+        for child in scheme:
+            tag = child.tag.rsplit("}", 1)[-1] if "}" in child.tag else child.tag
+            hexv = None
+            srgb = child.find(f"{{{A}}}srgbClr")
+            if srgb is not None and srgb.get("val"):
+                hexv = srgb.get("val")
+            else:
+                sysc = child.find(f"{{{A}}}sysClr")
+                if sysc is not None and sysc.get("lastClr"):
+                    hexv = sysc.get("lastClr")
+            if hexv and re.fullmatch(r"[0-9A-Fa-f]{6}", hexv):
+                out[tag] = hexv.upper()
+        break
+    return out
+
+
+# schemeClr 的别名 → clrScheme 槽位名（OOXML 两套写法并存）
+_SCHEME_ALIAS = {"tx1": "dk1", "tx2": "dk2", "bg1": "lt1", "bg2": "lt2"}
+
+
+def _palette_stats(deck: G.Pptx, theme_colors: dict | None = None) -> dict:
+    """统计 deck 里各颜色使用次数，判断「多强调色」这条红线有没有被破坏。
+
+    同时认两种写法：
+      * 字面量 a:solidFill/a:srgbClr —— 直接取 val；
+      * 主题色 a:solidFill/a:schemeClr val="accent1|bg2|tx2…" —— 经
+        read_theme_colors 的 clrScheme 映射成实际 hex 再计数（含 alpha 等修饰
+        符时仍按基础色统计；tint/shade 不还原，仅作观感统计用）。
+    只看填充与文字色，不数主题 12 个槽位本身（主题恒有值，统计它没有意义）。
+    输出 top 色与最大单色占比。
+    """
+    resolved_theme = theme_colors if theme_colors is not None else read_theme_colors(deck)
     counts = {}
     total = 0
     for part in deck.slide_parts:
@@ -1873,11 +1914,19 @@ def _palette_stats(deck: G.Pptx) -> dict:
         except (etree.XMLSyntaxError, KeyError):
             continue
         for fill in root.iter(f"{{{A}}}solidFill"):
+            val = None
             clr = fill.find(f"{{{A}}}srgbClr")
-            if clr is None:
-                continue
-            val = (clr.get("val") or "").upper()
-            if not re.fullmatch(r"[0-9A-F]{6}", val):
+            if clr is not None:
+                val = (clr.get("val") or "").upper()
+            else:
+                sch = fill.find(f"{{{A}}}schemeClr")
+                if sch is not None:
+                    key = sch.get("val") or ""
+                    key = _SCHEME_ALIAS.get(key, key)
+                    mapped = resolved_theme.get(key)
+                    if mapped:
+                        val = mapped
+            if not val or not re.fullmatch(r"[0-9A-F]{6}", val):
                 continue
             counts[val] = counts.get(val, 0) + 1
             total += 1

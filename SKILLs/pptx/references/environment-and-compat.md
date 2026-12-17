@@ -16,7 +16,7 @@
      带日期的实测快照）。保留 2026-11-30 / 2026-12-01 对 pptxgenjs 的校正结论不回退：
      它已装可用，预检只是把「文档断言」换成「每次现测」，防止环境再变时文档误导。 -->
 
-**如何判定（机制，优先于下方快照）**：跑 `python "$SKILLS_ROOT/office-base/scripts/preflight.py" --json`，读 `node.modules`（pptxgenjs/jszip/sharp/react 的 `require` 实测）、`python_modules`（按解释器分列 lxml/openpyxl/PIL/pptx/defusedxml/xlsxwriter/docx）、`system`（soffice/msedge/COM 注册表）。**每项以 `available` 字段为准**；`false` 时走替代路径，不现场安装。Node 探测的 NODE_PATH 兜底口径与本文一致（`SKILLs/pptx/node_modules` 优先）。
+**如何判定（机制，优先于下方快照）**：跑 `python "$SKILLS_ROOT/office-base/scripts/preflight.py" --json`，读 `node.modules`（pptxgenjs/jszip/sharp/react 的 `require` 实测）、`python_modules`（按解释器分列 lxml/openpyxl/PIL/pptx/defusedxml/xlsxwriter/docx）、`system`（soffice/msedge/COM 注册表）。**每项以 `available` 字段为准**；`false` 时走替代路径，不现场安装。Node 模块解析以 `SKILLs/pptx/node_modules` 优先；跨目录执行时**用脚本内绝对路径 require**（引擎会剥离 `NODE_PATH`，见下方 2026-12-17 校正）。
 
 **最近实测快照（2026-12-02，preflight.py 输出，仅供速读，具体包与解释器以当次预检为准）**：`pptxgenjs` **可用**（`SKILLs/pptx/node_modules/pptxgenjs` 4.0.1，`require` 返回 function）· `sharp` 0.35.5 / `react` 18.3.1 / `jszip` 3.10.2 **可用** · `lxml` 预检可用的运行时**可用**（`scripts/qa_deck.py` 与 `office-base/geometry.py` 只用它）· `python-pptx` / `Pillow` 仅部分候选运行时有（随包 `resources/python-win` 有；用户级只是候选，包清单以 `python_modules` / `recommended_python_for` 为准；`slide_text.py` 是否可跑按预检选带 `python-pptx` 的解释器）· **缩略图 `thumbnail.py` 整链不可用**：本机无 `soffice`，且其 Windows wrapper 的 `socket.AF_UNIX` 路径不可用，与是否装了 `Pillow` 无关，不恢复该路径 · `defusedxml` 各运行时均未装（用 `office-base/vendor/` 副本代替，预检 `_vendor_defusedxml` 项恒可用）· LibreOffice（`soffice`）/ `pdftoppm`（Poppler）**不可用**。
 
@@ -26,9 +26,10 @@
 
 ## 本客户端环境约束（nextclaw 注入）
 
-<!-- nextclaw-mod: 2026-12-01 全文统一原则（评测实证后定稿，与本文件 2026-11-30 两处校正一致）：
+<!-- nextclaw-mod: 2026-12-01 全文统一原则（评测实证后定稿，与本文件 2026-11-30 两处校正一致；2026-12-17 校正 NODE_PATH）：
      ① pptxgenjs **已安装可用**（SKILLs/pptx/node_modules/pptxgenjs 4.0.1），写脚本直接 require('pptxgenjs')；
-     ② 在别的目录执行报 MODULE_NOT_FOUND 时，用 NODE_PATH=<SKILLs/pptx/node_modules> 兜底，这是路径问题不是缺包；
+     ② 在别的目录执行报 MODULE_NOT_FOUND 时，**用脚本内绝对路径 require**（如 require('/…/SKILLs/pptx/node_modules/pptxgenjs')）——
+        引擎在 host exec 前会剥掉 NODE_PATH（blockedEverywhereKeys），`NODE_PATH=... node script.js` 前缀无效；这是路径问题不是缺包；
      ③ **不要现场 npm install**（客户端常离线）；
      ④ **任何「不可用」结论必须先实测（require / import 一次）再下**，不得把文档旧声明当实测事实——
         评测跑次 D6a 里模型引用旧文档「reportedly missing」直接放弃（exec=0、零产物），而同环境 D6b 正常走通，即为教训；
