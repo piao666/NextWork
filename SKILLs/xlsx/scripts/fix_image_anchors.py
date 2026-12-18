@@ -28,6 +28,8 @@ from/to 两个单元格锚点推导——用户改列宽/行高，图片跟着�
 （xdr:sp / xdr:graphicFrame）保持原样——图表随单元格缩放通常是期望行为。
 """
 
+from __future__ import annotations
+
 import argparse
 import json
 import re

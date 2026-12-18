@@ -2,6 +2,8 @@
 Validator for Word document XML files against XSD schemas.
 """
 
+from __future__ import annotations
+
 import random
 import re
 import tempfile

@@ -22,6 +22,8 @@ After running, add markers to word/document.xml so the comment is visible:
   <w:r><w:rPr><w:rStyle w:val="CommentReference"/></w:rPr><w:commentReference w:id="N"/></w:r>
 """
 
+from __future__ import annotations
+
 import argparse
 import os
 import random

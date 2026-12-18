@@ -65,6 +65,8 @@ bid 能取到只声明在 general-doc 里的字段（figure、table 等）。--o
 优先于 --override。
 """
 
+from __future__ import annotations
+
 import argparse
 import copy
 import json

@@ -51,7 +51,7 @@ OOXML 文档四类确定性工具的共享底座。**这不是用户技能**,doc
 
 ## 依赖
 
-- Python 3.11(随包 `resources/python-win` 实测 3.11.9;旧文档 3.12 是笔误)。
+- Python 3.11(随包 `resources/python-win` 实测 3.11.9;旧文档 3.12 是笔误)。**脚本兼容下探到 Python 3.9**:`SKILLs/**/*.py` 已去掉 `match`(3.10+ 语法)并给 PEP 604 注解补 `from __future__ import annotations`,故 macOS 系统 Python 3.9 也能跑 `preflight.py`/`validate.py`/`qa_deck.py` 等(回归见 `office-base/test_py39_compat.py`);但 `lxml`/`openpyxl`/`xlsxwriter` 等仍按 `preflight.py` 的 `recommended_python_for` 选带包的解释器。
 - `lxml`(必需,XSD 与树操作都靠它)。
 - `defusedxml` **已随包 vendored 在 `vendor/`**,无需 pip 安装。`validate.py` 在 import 前把 `vendor/` 插入 `sys.path`;自行调用 `validators/` 或 `helpers/` 子模块时须同样确保 `vendor/` 在 `sys.path`,否则 import 会找系统包。
 

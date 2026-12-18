@@ -235,48 +235,49 @@ def main():
             _fail(f"{path} is not a directory or Office file")
         unpacked_dir = path
 
-    match family:
-        case "docx":
-            validators = [
-                DOCXSchemaValidator(unpacked_dir, original_file, verbose=args.verbose),
-            ]
-            if args.author is not None:
-                validators.append(
-                    RedliningValidator(unpacked_dir, original_file, verbose=args.verbose)  
-                )
-            elif original_file and _has_tracked_changes(unpacked_dir):
-                print(
-                    "Note: this document has tracked changes; they were not "
-                    "checked against the original (pass --author to check)."
-                )
-        case "pptx":
-            validators = [
-                PPTXSchemaValidator(unpacked_dir, original_file, verbose=args.verbose),
-            ]
-        case "xlsx":
-            # --- Local modification: 改做 XML 良构检查并明示范围 -----------
-            # nextclaw-mod 2026-11-27：原文案指向 xlsx 技能的 recalc.py，但本机无
-            # LibreOffice/soffice，该脚本执行必然失败（死路）。改为指向公式重算章节
-            # 的读回自检替代，避免调用方照着去跑一条必定报错的命令。
-            exts = ", ".join(k for k, v in sorted(OOXML_FAMILY.items()) if v == "xlsx")
-            print(
-                f"NOTE: XSD schema validation is NOT performed for xlsx-family files "
-                f"({exts}). Only XML well-formedness is checked below. "
-                "Formula-error checking is NOT available here: the xlsx skill's "
-                "recalc.py requires LibreOffice/soffice, which is not installed and "
-                "cannot be installed on this host. See the xlsx skill's "
-                "formula-recalculation section for the read-back self-check that "
-                "replaces it (assert on formula strings, not cached values)."
+    # Python 3.9 兼容：原为 match family / case 分支（3.10+ 语法），macOS 系统
+    # Python 3.9 直接 SyntaxError；改成等价的 if/elif，语义逐分支保持一致。
+    if family == "docx":
+        validators = [
+            DOCXSchemaValidator(unpacked_dir, original_file, verbose=args.verbose),
+        ]
+        if args.author is not None:
+            validators.append(
+                RedliningValidator(unpacked_dir, original_file, verbose=args.verbose)  
             )
-            ok = _check_xml_wellformed(unpacked_dir)
-            if temp_dir_ctx is not None:
-                temp_dir_ctx.cleanup()
-            print("All validations PASSED!" if ok else "FAILED - XML well-formedness errors found")
-            sys.exit(0 if ok else 1)
-            # -------------------------------------------------------------
-        case _:
-            print(f"Error: Validation not supported for file type {family}")
-            sys.exit(1)
+        elif original_file and _has_tracked_changes(unpacked_dir):
+            print(
+                "Note: this document has tracked changes; they were not "
+                "checked against the original (pass --author to check)."
+            )
+    elif family == "pptx":
+        validators = [
+            PPTXSchemaValidator(unpacked_dir, original_file, verbose=args.verbose),
+        ]
+    elif family == "xlsx":
+        # --- Local modification: 改做 XML 良构检查并明示范围 -----------
+        # nextclaw-mod 2026-11-27：原文案指向 xlsx 技能的 recalc.py，但本机无
+        # LibreOffice/soffice，该脚本执行必然失败（死路）。改为指向公式重算章节
+        # 的读回自检替代，避免调用方照着去跑一条必定报错的命令。
+        exts = ", ".join(k for k, v in sorted(OOXML_FAMILY.items()) if v == "xlsx")
+        print(
+            f"NOTE: XSD schema validation is NOT performed for xlsx-family files "
+            f"({exts}). Only XML well-formedness is checked below. "
+            "Formula-error checking is NOT available here: the xlsx skill's "
+            "recalc.py requires LibreOffice/soffice, which is not installed and "
+            "cannot be installed on this host. See the xlsx skill's "
+            "formula-recalculation section for the read-back self-check that "
+            "replaces it (assert on formula strings, not cached values)."
+        )
+        ok = _check_xml_wellformed(unpacked_dir)
+        if temp_dir_ctx is not None:
+            temp_dir_ctx.cleanup()
+        print("All validations PASSED!" if ok else "FAILED - XML well-formedness errors found")
+        sys.exit(0 if ok else 1)
+        # -------------------------------------------------------------
+    else:
+        print(f"Error: Validation not supported for file type {family}")
+        sys.exit(1)
 
     folders = folder_entries(packed_file) if packed_file is not None else []
 
