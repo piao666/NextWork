@@ -31,6 +31,8 @@
 退出码：0 预检完成（个别项不可用也在 JSON 里报，不算脚本失败）/ 1 参数错误。
 """
 
+from __future__ import annotations
+
 import argparse
 import concurrent.futures
 import glob

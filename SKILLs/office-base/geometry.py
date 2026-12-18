@@ -30,6 +30,8 @@ pptx 侧（2026-11-30 新增，服务 pptx 技能的几何 QA）：
     - pptx 侧零额外依赖：只用 zipfile + lxml
 """
 
+from __future__ import annotations
+
 import hashlib
 import os
 import posixpath

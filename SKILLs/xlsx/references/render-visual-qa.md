@@ -69,10 +69,11 @@
    - **只用后台无头 CLI**：禁止为本地产物调用交互式 `browser`、`computer-use` 等桌面工具或 headed Playwright/Puppeteer；禁止打开可见、最小化或会抢焦点的浏览器窗口，禁止切换桌面；**禁止为本地产物启动 `http.server` 或其他本机 HTTP 服务供截图/展示**。例如 macOS 预检 `/Applications/Google Chrome.app/Contents/MacOS/Google Chrome` 后，以参数数组直接执行（Windows/Linux 也使用预检 `path`，不假定 PATH 里有 `chrome`/`edge`）：
      ```bash
      # HTML_URI 是本地 HTML 绝对路径的 file:// URI；TMP_DIR 为自建私有临时目录的绝对路径
-     "$HEADLESS_BROWSER" --headless=new --disable-gpu --no-first-run --disable-extensions \
+     "$HEADLESS_BROWSER" --headless=new --no-first-run --disable-extensions \
        --user-data-dir="$TMP_DIR/profile" --window-size=1200,800 \
        --screenshot="$TMP_DIR/preview.png" "$HTML_URI"
      ```
+     **不要加 `--disable-gpu`**：部分 macOS/受限环境会因它报 `GPU process isn't usable` 而截不出图。**受限沙箱**若因浏览器沙箱限制无法启动（如报 sandbox 相关错误），本次调用改用 `--headless=new --no-sandbox`（不带 `--disable-gpu`）；否则会出现预检 `available:true` 但第 3 级无法出图。`--no-sandbox` 只用于这里受控的本地 HTML 无头 CLI，不写入全局或日常浏览器配置，也不作为可见通道的替代。
      用 Python 调 `subprocess.run([headless_browser, ...], ...)` 时同样逐项传参数，避免 shell 引号歧义；`HEADLESS_BROWSER` 只能取预检 `system.headless_browser.path`。旧版 Chromium 若不识别 `--headless=new` 才可试 `--headless`，仍为无头 CLI；失败不换可见通道、不起 HTTP 服务。只清理自己创建的临时目录，不删交付物、快照或用户数据。
    - **必须在回复里显式标注「非本体渲染」**：它还原的是数据网格，不还原真实行高、字体度量、打印分页与图片锚点，结论不得等同 Excel / WPS 里的实际效果。回复例：`非本体渲染，仅供数据核对，排版仍需 Excel/WPS 打开确认`。
    - `available:false`、CLI 失败或截图未产出时按上方「无可用路径才跳过并披露」处理，不反复重试或尝试其它可见通道。
